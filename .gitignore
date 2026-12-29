@@ -1,0 +1,39 @@
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+
+# Python Virtual Environments & Caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+build/
+dist/
+
+# Node / Electron
+desktop/node_modules/
+node_modules/
+desktop/dist/
+desktop/dist-electron/
+desktop/release/
+
+# Runtime Data, Databases, Logs & Exports
+PhoenixReconData/
+data/
+*.db
+*.db-wal
+*.db-shm
+logs/
+exports/
+
+# Reference Specification Documents (Excluded per Repo Hygiene Policy)
+Phoenix_Recon_PRD_v1.0.md
+Phoenix_Recon_ARCHITECTURE_v1.0.md
+phoenix_recon_database_schema_v1.0.md
+Phoenix_Recon_Phase-Wise_Development_Plan_(PWD).md

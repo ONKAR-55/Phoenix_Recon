@@ -1,0 +1,8 @@
+{
+  "name": "phoenix/demo-php",
+  "require": {
+    "php": "^8.2",
+    "guzzlehttp/guzzle": "^7.5.0",
+    "symfony/http-kernel": "6.2.0"
+  }
+}
