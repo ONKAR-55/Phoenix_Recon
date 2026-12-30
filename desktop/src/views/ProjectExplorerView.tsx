@@ -1,5 +1,5 @@
-import React, { useEffect, useState } from 'react';
-import { ChevronDown, ChevronRight, FileCode2, Folder, Search } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { ChevronDown, ChevronRight, FileCode2, Folder, Search, Cpu } from 'lucide-react';
 import type { PhoenixApiClient } from '../services/apiClient';
 import type {
   ArtifactViewResponse,
@@ -10,6 +10,7 @@ import type {
 } from '../types/api';
 import { ProvenanceBadge, SourceMapBadge } from '../components/Badges';
 import { CodeViewer } from '../components/CodeViewer';
+import { PageLoader, SkeletonList } from '../components/Loaders';
 
 const NON_FILE_SEARCH_ENTITY_TYPES = new Set(['frontend_route', 'api_endpoint', 'finding']);
 const FILE_BACKED_SEARCH_ENTITY_TYPES = new Set([
@@ -66,6 +67,38 @@ export const ProjectExplorerView: React.FC<ProjectExplorerViewProps> = ({
   const [loadingTree, setLoadingTree] = useState(false);
   const [loadingFile, setLoadingFile] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [codeOriginFilter, setCodeOriginFilter] = useState<'all' | 'app' | 'browser'>('all');
+
+  const isBrowserGeneratedPath = (nodePath: string): boolean =>
+    nodePath === 'source/browser-generated' ||
+    nodePath.startsWith('source/browser-generated/');
+
+  const filteredTree = useMemo(() => {
+    if (codeOriginFilter === 'all') return tree;
+    const filterNodes = (nodes: TreeNodeDTO[]): TreeNodeDTO[] => {
+      const result: TreeNodeDTO[] = [];
+      for (const node of nodes) {
+        const isBrowser = isBrowserGeneratedPath(node.path);
+        if (codeOriginFilter === 'app' && isBrowser) {
+          continue;
+        }
+        if (node.node_type === 'directory') {
+          const nextChildren = filterNodes(node.children || []);
+          if (codeOriginFilter === 'browser') {
+            if (isBrowser || nextChildren.length > 0) {
+              result.push({ ...node, children: isBrowser ? node.children : nextChildren });
+            }
+          } else {
+            result.push({ ...node, children: nextChildren });
+          }
+        } else if (codeOriginFilter === 'browser' ? isBrowser : !isBrowser) {
+          result.push(node);
+        }
+      }
+      return result;
+    };
+    return filterNodes(tree);
+  }, [tree, codeOriginFilter]);
 
   useEffect(() => {
     if (!project || !version) {
@@ -163,6 +196,7 @@ export const ProjectExplorerView: React.FC<ProjectExplorerViewProps> = ({
     nodes.map((node) => {
       if (node.node_type === 'directory') {
         const isOpen = !!expandedDirs[node.path];
+        const isBrowserDir = node.name === 'browser-generated' || isBrowserGeneratedPath(node.path);
         return (
           <div key={node.path}>
             <button
@@ -172,8 +206,17 @@ export const ProjectExplorerView: React.FC<ProjectExplorerViewProps> = ({
               onClick={() => toggleDir(node.path)}
             >
               {isOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-              <Folder size={14} color="#60a5fa" />
+              {isBrowserDir ? (
+                <Cpu size={14} color="var(--tone-warning)" />
+              ) : (
+                <Folder size={14} color="var(--accent-primary)" />
+              )}
               <span className="mono">{node.name}</span>
+              {node.name === 'browser-generated' && (
+                <span className="badge badge-warning" title="Separated browser/automation/bundler-generated code">
+                  Runtime
+                </span>
+              )}
             </button>
             {isOpen && node.children?.length > 0 && renderTreeNodes(node.children, depth + 1)}
           </div>
@@ -317,11 +360,43 @@ export const ProjectExplorerView: React.FC<ProjectExplorerViewProps> = ({
               {loadingTree ? 'Loading…' : `v${version.version_number}`}
             </span>
           </div>
+          <div
+            className="row-flex"
+            style={{
+              padding: '6px 8px',
+              gap: 4,
+              borderBottom: '1px solid var(--border-subtle)',
+            }}
+            role="group"
+            aria-label="Filter code origin"
+          >
+            {([
+              ['all', 'All'],
+              ['app', 'App Code'],
+              ['browser', 'Browser-Gen'],
+            ] as const).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                className={`btn btn-sm ${codeOriginFilter === key ? 'btn-primary' : ''}`}
+                style={{ padding: '2px 7px', fontSize: 11, flex: 1 }}
+                onClick={() => setCodeOriginFilter(key)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
           <div className="tree-scroll">
-            {tree.length === 0 ? (
-              <div style={{ color: 'var(--text-muted)', padding: 8 }}>No artifacts indexed yet.</div>
+            {loadingTree ? (
+              <SkeletonList rows={8} />
+            ) : filteredTree.length === 0 ? (
+              <div style={{ color: 'var(--text-muted)', padding: 8 }}>
+                {codeOriginFilter === 'browser'
+                  ? 'No browser-generated artifacts separated in this version.'
+                  : 'No artifacts indexed yet.'}
+              </div>
             ) : (
-              renderTreeNodes(tree)
+              renderTreeNodes(filteredTree)
             )}
           </div>
         </div>
@@ -359,7 +434,7 @@ export const ProjectExplorerView: React.FC<ProjectExplorerViewProps> = ({
           </div>
 
           {loadingFile ? (
-            <div style={{ padding: 16, color: 'var(--text-secondary)' }}>Loading file content…</div>
+            <PageLoader message="Loading file content…" />
           ) : artifactResponse ? (
             <>
               <CodeViewer

@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Server, Shield, RefreshCw } from 'lucide-react';
+import { Server, Shield, RefreshCw, Sun, Moon } from 'lucide-react';
 import type { PhoenixApiClient } from '../services/apiClient';
 import { Badge } from '../components/Badges';
 
@@ -8,6 +8,8 @@ interface SettingsViewProps {
   connectionMode: 'managed-python' | 'external-env' | 'browser-dev';
   platform: string;
   healthStatus: { status: string; version: string } | null;
+  theme: 'dark' | 'light';
+  onToggleTheme: () => void;
   onUpdateConnection: (apiUrl: string, token: string) => void;
   onCheckHealth: () => void;
 }
@@ -17,6 +19,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   connectionMode,
   platform,
   healthStatus,
+  theme,
+  onToggleTheme,
   onUpdateConnection,
   onCheckHealth,
 }) => {
@@ -40,9 +44,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             Local loopback backend status, Electron security boundary posture, and default redaction/scope configuration.
           </p>
         </div>
-        <button type="button" className="btn" onClick={onCheckHealth}>
-          <RefreshCw size={14} /> Check Health
-        </button>
+        <div className="row-flex">
+          <button type="button" className="theme-toggle" onClick={onToggleTheme}>
+            {theme === 'dark' ? <Sun size={14} /> : <Moon size={14} />}
+            <span>{theme === 'dark' ? 'Switch to Day Theme' : 'Switch to Night Theme'}</span>
+          </button>
+          <button type="button" className="btn" onClick={onCheckHealth}>
+            <RefreshCw size={14} /> Check Health
+          </button>
+        </div>
       </div>
 
       {savedMsg && <div className="alert alert-info">{savedMsg}</div>}

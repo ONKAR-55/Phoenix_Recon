@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { RefreshCw, ShieldAlert, Play } from 'lucide-react';
+import { RefreshCw, ShieldAlert, Play, FolderKanban } from 'lucide-react';
 import type { PhoenixApiClient } from '../services/apiClient';
 import type {
   AdvisoryFreshness,
@@ -11,6 +11,7 @@ import type {
   TreeNodeDTO,
 } from '../types/api';
 import { OriginBadge, TaskStatusBadge } from '../components/Badges';
+import { ProgressBar, SkeletonCard, Spinner } from '../components/Loaders';
 import { flattenFileNodes } from '../utils/syntax';
 
 interface DashboardViewProps {
@@ -19,6 +20,7 @@ interface DashboardViewProps {
   selectedProject: ProjectSummary | null;
   versions: ProjectVersion[];
   selectedVersion: ProjectVersion | null;
+  onSelectVersion?: (versionId: string) => void;
   tasks: BackgroundTaskDTO[];
   onRefreshAll: () => void;
   onNavigate: (view: string) => void;
@@ -42,6 +44,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   selectedProject,
   versions,
   selectedVersion,
+  onSelectVersion,
   tasks,
   onRefreshAll,
   onNavigate,
@@ -119,13 +122,31 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           </p>
         </div>
         <div className="row-flex">
+          {versions.length > 0 && onSelectVersion && (
+            <select
+              aria-label="Select project version"
+              className="select"
+              style={{ width: 190 }}
+              value={selectedVersion?.id ?? ''}
+              onChange={(e) => onSelectVersion(e.target.value)}
+            >
+              {versions.map((v) => (
+                <option key={v.id} value={v.id}>
+                  v{v.version_number} {v.label ? `(${v.label})` : `— ${v.completeness_status}`}
+                </option>
+              ))}
+            </select>
+          )}
+          <button type="button" className="btn" onClick={() => onNavigate('projects')}>
+            <FolderKanban size={14} /> Switch Project
+          </button>
           {selectedProject && selectedVersion && (
             <button type="button" className="btn btn-primary" onClick={handleRunFullAnalysis}>
               <Play size={14} /> Run Full Analysis
             </button>
           )}
           <button type="button" className="btn" onClick={() => { onRefreshAll(); void loadMetrics(); }}>
-            <RefreshCw size={14} /> Refresh
+            {loading ? <Spinner size="sm" /> : <RefreshCw size={14} />} Refresh
           </button>
         </div>
       </div>
@@ -133,45 +154,54 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       {error && <div className="alert alert-danger">{error}</div>}
       {analysisMessage && <div className="alert alert-info">{analysisMessage}</div>}
 
-      <div className="grid-cards" style={{ marginBottom: 14 }}>
-        <div className="card">
-          <div className="stat-label">Projects</div>
-          <div className="stat-value">{projects.length}</div>
-          <div className="row-flex">
-            {selectedProject ? (
-              <OriginBadge origin={selectedProject.origin_type} />
-            ) : (
-              <span style={{ color: 'var(--text-muted)' }}>No project selected</span>
-            )}
-          </div>
+      {loading && !metrics ? (
+        <div className="grid-cards" style={{ marginBottom: 14 }}>
+          <SkeletonCard lines={3} />
+          <SkeletonCard lines={3} />
+          <SkeletonCard lines={3} />
+          <SkeletonCard lines={3} />
         </div>
+      ) : (
+        <div className="grid-cards" style={{ marginBottom: 14 }}>
+          <div className="card">
+            <div className="stat-label">Projects</div>
+            <div className="stat-value">{projects.length}</div>
+            <div className="row-flex">
+              {selectedProject ? (
+                <OriginBadge origin={selectedProject.origin_type} />
+              ) : (
+                <span style={{ color: 'var(--text-muted)' }}>No project selected</span>
+              )}
+            </div>
+          </div>
 
-        <div className="card">
-          <div className="stat-label">Versions (Active Project)</div>
-          <div className="stat-value">{versions.length}</div>
-          <div style={{ color: 'var(--text-secondary)', fontSize: 12 }}>
-            {selectedVersion ? `v${selectedVersion.version_number} (${selectedVersion.completeness_status})` : 'No version'}
+          <div className="card">
+            <div className="stat-label">Versions (Active Project)</div>
+            <div className="stat-value">{versions.length}</div>
+            <div style={{ color: 'var(--text-secondary)', fontSize: 12 }}>
+              {selectedVersion ? `v${selectedVersion.version_number} (${selectedVersion.completeness_status})` : 'No version'}
+            </div>
           </div>
-        </div>
 
-        <div className="card">
-          <div className="stat-label">Artifacts Indexed</div>
-          <div className="stat-value">{loading ? '…' : (metrics?.artifactCount ?? 0)}</div>
-          <div style={{ color: 'var(--text-secondary)', fontSize: 12 }}>
-            Symbols: {metrics?.symbolCount ?? 0}
+          <div className="card">
+            <div className="stat-label">Artifacts Indexed</div>
+            <div className="stat-value">{loading ? '…' : (metrics?.artifactCount ?? 0)}</div>
+            <div style={{ color: 'var(--text-secondary)', fontSize: 12 }}>
+              Symbols: {metrics?.symbolCount ?? 0}
+            </div>
           </div>
-        </div>
 
-        <div className="card">
-          <div className="stat-label">Advisory Freshness</div>
-          <div className="stat-value" style={{ fontSize: 18, textTransform: 'uppercase' }}>
-            {metrics?.advisoryFreshness ?? 'offline'}
-          </div>
-          <div style={{ color: 'var(--text-secondary)', fontSize: 12 }}>
-            Advisories matched: {metrics?.advisoryCount ?? 0}
+          <div className="card">
+            <div className="stat-label">Advisory Freshness</div>
+            <div className="stat-value" style={{ fontSize: 18, textTransform: 'uppercase' }}>
+              {metrics?.advisoryFreshness ?? 'offline'}
+            </div>
+            <div style={{ color: 'var(--text-secondary)', fontSize: 12 }}>
+              Advisories matched: {metrics?.advisoryCount ?? 0}
+            </div>
           </div>
         </div>
-      </div>
+      )}
 
       <div className="grid-2" style={{ marginBottom: 14 }}>
         <div className="card">
@@ -251,7 +281,27 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                     <td>
                       <TaskStatusBadge status={task.status} />
                     </td>
-                    <td className="mono">{task.progress_percent}%</td>
+                    <td style={{ minWidth: 140 }}>
+                      <div className="row-flex" style={{ gap: 8, flexWrap: 'nowrap' }}>
+                        <div style={{ flex: 1 }}>
+                          <ProgressBar
+                            value={task.progress_percent}
+                            indeterminate={task.status === 'queued'}
+                            animated={task.status === 'running'}
+                            tone={
+                              task.status === 'completed'
+                                ? 'success'
+                                : task.status === 'failed'
+                                  ? 'danger'
+                                  : 'accent'
+                            }
+                          />
+                        </div>
+                        <span className="mono" style={{ width: 32, fontSize: 11 }}>
+                          {task.progress_percent}%
+                        </span>
+                      </div>
+                    </td>
                     <td>{task.error_message || task.message || '—'}</td>
                   </tr>
                 ))}

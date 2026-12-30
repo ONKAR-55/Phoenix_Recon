@@ -68,6 +68,233 @@ _CSS_URL_RE = re.compile(r"""url\(\s*(['"]?)([^'")\s]+)\1\s*\)""", re.IGNORECASE
 _URI_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
 _DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
 
+_BROWSER_EXTENSION_SCHEMES = (
+    "chrome-extension://",
+    "moz-extension://",
+    "ms-browser-extension://",
+    "safari-extension://",
+    "safari-web-extension://",
+    "chrome://",
+    "edge://",
+    "devtools://",
+    "about:",
+    "view-source:",
+    "blob:",
+)
+
+_BUNDLER_RUNTIME_PATH_MARKERS = (
+    "/@vite/client",
+    "/@vite/env",
+    "/@react-refresh",
+    "/__vite_ping",
+    "/__webpack_hmr",
+    "/webpack-dev-server",
+    "/sockjs-node/",
+    "/_next/static/development/",
+)
+
+_AUTOMATION_CONTENT_MARKERS = (
+    "__playwright__binding__",
+    "__pwinitscripts",
+    "__pw_manual",
+    "window.__playwright",
+    "cdc_adoqpoasnfa76pfczlmcfl",
+    "__webdriver_evaluate",
+    "__selenium_evaluate",
+    "__driver_evaluate",
+    "callphantom",
+    "_phantom",
+)
+
+_EXTENSION_CONTENT_MARKERS = (
+    "sourceurl=chrome-extension://",
+    "sourceurl=moz-extension://",
+    "sourceurl=devtools://",
+    "sourceurl=edge://",
+    "__react_devtools_global_hook__",
+    "__vue_devtools_global_hook__",
+    "__redux_devtools_extension__",
+)
+
+_INLINE_SCRIPT_TAG_RE = re.compile(
+    r"<script\b([^>]*)>([\s\S]*?)</script\s*>",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class ScriptOriginClassification:
+    """Distinguishes real application JS from browser/automation/bundler-generated code."""
+
+    category: str  # app_code | automation_injected | extension_injected | bundler_runtime | browser_polyfill
+    is_browser_generated: bool
+    reason: str
+    confidence: float
+    subfolder: str = ""
+
+
+def classify_script_origin(
+    url: str,
+    content: bytes | str = b"",
+    *,
+    content_type: str | None = None,
+) -> ScriptOriginClassification:
+    """Classify whether a JS script is real app code or browser/runtime-generated boilerplate."""
+    del content_type
+    url_lower = (url or "").strip().lower()
+    path_lower = urlsplit(url_lower).path if "://" in url_lower else url_lower
+
+    # 1. URL-scheme checks (browser internals, extensions, devtools)
+    for scheme in _BROWSER_EXTENSION_SCHEMES:
+        if url_lower.startswith(scheme):
+            if "extension" in scheme or scheme in {"devtools://", "chrome://", "edge://"}:
+                return ScriptOriginClassification(
+                    category="extension_injected",
+                    is_browser_generated=True,
+                    reason=f"browser_or_extension_scheme:{scheme}",
+                    confidence=0.99,
+                    subfolder="extensions",
+                )
+            return ScriptOriginClassification(
+                category="bundler_runtime",
+                is_browser_generated=True,
+                reason=f"synthetic_scheme:{scheme}",
+                confidence=0.85,
+                subfolder="inline-runtime",
+            )
+
+    # 2. Dev-server / HMR / bundler runtime URL patterns
+    for marker in _BUNDLER_RUNTIME_PATH_MARKERS:
+        if marker in path_lower:
+            return ScriptOriginClassification(
+                category="bundler_runtime",
+                is_browser_generated=True,
+                reason=f"dev_runtime_path:{marker}",
+                confidence=0.96,
+                subfolder="bundler-runtime",
+            )
+    if path_lower.endswith(".hot-update.js") or "/hot-update." in path_lower:
+        return ScriptOriginClassification(
+            category="bundler_runtime",
+            is_browser_generated=True,
+            reason="hmr_hot_update_chunk",
+            confidence=0.97,
+            subfolder="bundler-runtime",
+        )
+
+    # 3. Content signature checks (case-insensitive on leading sample + full text capped)
+    text = (
+        content.decode("utf-8", errors="replace")
+        if isinstance(content, (bytes, bytearray))
+        else str(content or "")
+    )
+    sample = text[:200_000].lower()
+
+    for marker in _AUTOMATION_CONTENT_MARKERS:
+        if marker in sample:
+            return ScriptOriginClassification(
+                category="automation_injected",
+                is_browser_generated=True,
+                reason=f"automation_signature:{marker}",
+                confidence=0.98,
+                subfolder="automation",
+            )
+
+    for marker in _EXTENSION_CONTENT_MARKERS:
+        if marker in sample:
+            # Avoid false positive if a huge app bundle merely checks for devtools hook.
+            if marker.startswith("sourceurl=") or len(text) < 20_000:
+                return ScriptOriginClassification(
+                    category="extension_injected",
+                    is_browser_generated=True,
+                    reason=f"extension_signature:{marker}",
+                    confidence=0.92,
+                    subfolder="extensions",
+                )
+
+    # Vite HMR / React Fast Refresh runtime boilerplate
+    if (
+        ("createhotcontext" in sample and "vite" in sample and len(text) < 120_000)
+        or ("$refreshreg$" in sample and "$refreshsig$" in sample and "performreactrefresh" in sample)
+        or ("webpackhotupdate" in sample and len(text) < 50_000)
+    ):
+        return ScriptOriginClassification(
+            category="bundler_runtime",
+            is_browser_generated=True,
+            reason="hmr_or_refresh_runtime",
+            confidence=0.9,
+            subfolder="bundler-runtime",
+        )
+
+    # Standalone polyfill / regenerator runtime (only when clearly dedicated polyfill code)
+    has_app_io = any(tok in sample for tok in ("fetch(", "xmlhttprequest", "/api/", "document.queryselector", "express(", "router."))
+    if not has_app_io and len(text) < 80_000:
+        if ("regeneratorruntime" in sample and "mark(" in sample and "wrap(" in sample) or (
+            "core-js" in sample and "polyfill" in sample
+        ):
+            return ScriptOriginClassification(
+                category="browser_polyfill",
+                is_browser_generated=True,
+                reason="standalone_polyfill_runtime",
+                confidence=0.82,
+                subfolder="polyfills",
+            )
+
+    return ScriptOriginClassification(
+        category="app_code",
+        is_browser_generated=False,
+        reason="application_resource",
+        confidence=0.9,
+        subfolder="",
+    )
+
+
+def strip_browser_injected_html_scripts(
+    html_text: str,
+    *,
+    page_url: str = "",
+) -> tuple[str, list[dict[str, str]]]:
+    """Remove Playwright/extension/devtools-injected <script> tags from a captured DOM snapshot."""
+    stripped: list[dict[str, str]] = []
+
+    def _replace(match: re.Match[str]) -> str:
+        attrs = match.group(1) or ""
+        body = match.group(2) or ""
+        attrs_lower = attrs.lower()
+
+        src_match = re.search(r"""src\s*=\s*['"]?([^'">\s]+)""", attrs, re.IGNORECASE)
+        src_val = src_match.group(1) if src_match else ""
+        src_lower = src_val.lower()
+
+        reason = ""
+        category = ""
+        if any(src_lower.startswith(s) for s in _BROWSER_EXTENSION_SCHEMES if s != "blob:"):
+            reason = f"injected_script_src:{src_lower[:64]}"
+            category = "extension_injected"
+        elif 'data-pw-' in attrs_lower or 'id="__playwright' in attrs_lower or "id='__playwright" in attrs_lower:
+            reason = "playwright_dom_script_attribute"
+            category = "automation_injected"
+        elif not src_val and body.strip():
+            cls = classify_script_origin(page_url, body)
+            if cls.is_browser_generated and cls.category in {"automation_injected", "extension_injected"}:
+                reason = cls.reason
+                category = cls.category
+
+        if reason:
+            stripped.append(
+                {
+                    "category": category,
+                    "reason": reason,
+                    "src": redact_url(src_val) if src_val else "",
+                    "inline_preview": body.strip()[:160],
+                }
+            )
+            return ""
+        return match.group(0)
+
+    cleaned = _INLINE_SCRIPT_TAG_RE.sub(_replace, html_text)
+    return cleaned, stripped
+
 
 @dataclass(frozen=True, slots=True)
 class ScopeDecision:
@@ -958,6 +1185,8 @@ class _CaptureSessionState:
         self.fetched_assets: dict[str, str] = {}  # url -> artifact_id
         self.observed_api_records: list[dict[str, Any]] = []
         self.frontend_route_records: list[dict[str, Any]] = []
+        self.script_classifications: list[dict[str, Any]] = []
+        self.stripped_inline_scripts: list[dict[str, Any]] = []
         self.pages_visited_count = 0
         self.requests_count = 0
         self.errors: list[str] = []
@@ -1198,6 +1427,7 @@ class _CaptureSessionState:
         source_map_exposed: int = 0,
         source_map_status: str | None = None,
         deobfuscated_relative_path: str | None = None,
+        is_excluded_from_analysis: bool = False,
         index_in_fts: bool = True,
     ) -> str:
         dest = resolve_safe_path(self.version_root, relative_path)
@@ -1232,7 +1462,7 @@ class _CaptureSessionState:
                     original_url, mime_type, size_bytes, sha256, http_status,
                     source_map_url, source_map_exposed, source_map_status,
                     is_sensitive, is_excluded_from_analysis, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
                 """,
                 (
                     art_id,
@@ -1251,6 +1481,7 @@ class _CaptureSessionState:
                     source_map_url,
                     source_map_exposed,
                     source_map_status,
+                    1 if is_excluded_from_analysis else 0,
                     now,
                 ),
             )
@@ -2055,16 +2286,45 @@ class HttpReconstructionEngine:
             asset_role=asset_role,
             used_paths=None,
         )
+        is_browser_gen = False
+        provenance = ProvenanceType.DOWNLOADED.value
+        if art_type == ArtifactType.JAVASCRIPT.value:
+            script_cls = classify_script_origin(fetched.final_url, fetched.body, content_type=ctype)
+            if script_cls.is_browser_generated:
+                is_browser_gen = True
+                provenance = ProvenanceType.INFERRED.value
+                sub_name = Path(raw_rel_path).name
+                raw_rel_path = f"source/browser-generated/{script_cls.subfolder}/{sub_name}"
+                state.log_event(
+                    "browser_generated_script_separated",
+                    f"Separated {script_cls.category} script ({script_cls.reason}): {redact_url(fetched.final_url)}",
+                )
+            state.script_classifications.append(
+                {
+                    "url": redact_url(fetched.final_url),
+                    "category": script_cls.category,
+                    "is_browser_generated": script_cls.is_browser_generated,
+                    "reason": script_cls.reason,
+                    "confidence": script_cls.confidence,
+                    "target_path": raw_rel_path,
+                }
+            )
         rel_path = state.reserve_unique_relative_path(raw_rel_path, fetched.body)
+        if state.script_classifications and art_type == ArtifactType.JAVASCRIPT.value:
+            state.script_classifications[-1]["target_path"] = rel_path
         art_id = state.save_source_artifact(
             relative_path=rel_path,
             content=fetched.body,
             artifact_type=art_type,
-            provenance_type=ProvenanceType.DOWNLOADED.value,
+            provenance_type=provenance,
             original_url=fetched.final_url,
             mime_type=ctype or None,
             http_status=fetched.status_code,
-            index_in_fts=art_type in {ArtifactType.JAVASCRIPT.value, ArtifactType.STYLESHEET.value},
+            is_excluded_from_analysis=is_browser_gen,
+            index_in_fts=(
+                art_type in {ArtifactType.JAVASCRIPT.value, ArtifactType.STYLESHEET.value}
+                and not is_browser_gen
+            ),
         )
         state.fetched_assets[norm_asset] = art_id
         self._record_page_asset(
@@ -2082,7 +2342,7 @@ class HttpReconstructionEngine:
             evidence_type=EvidenceType.OBSERVED.value,
         )
 
-        if art_type in {ArtifactType.JAVASCRIPT.value, ArtifactType.STYLESHEET.value}:
+        if art_type in {ArtifactType.JAVASCRIPT.value, ArtifactType.STYLESHEET.value} and not is_browser_gen:
             state.beautify_artifact(
                 artifact_id=art_id,
                 source_rel_path=rel_path,
@@ -2090,7 +2350,7 @@ class HttpReconstructionEngine:
                 artifact_type=art_type,
             )
 
-        if art_type == ArtifactType.JAVASCRIPT.value:
+        if art_type == ArtifactType.JAVASCRIPT.value and not is_browser_gen:
             state.process_source_map(
                 client=client,
                 js_artifact_id=art_id,
@@ -2321,26 +2581,55 @@ class PlaywrightCaptureEngine:
                                 asset_role=asset_role,
                                 used_paths=None,
                             )
+                            is_browser_gen = False
+                            provenance = ProvenanceType.DOWNLOADED.value
+                            if art_type == ArtifactType.JAVASCRIPT.value:
+                                script_cls = classify_script_origin(norm_asset, fetched.body, content_type=ctype)
+                                if script_cls.is_browser_generated:
+                                    is_browser_gen = True
+                                    provenance = ProvenanceType.INFERRED.value
+                                    sub_name = Path(raw_rel_path).name
+                                    raw_rel_path = f"source/browser-generated/{script_cls.subfolder}/{sub_name}"
+                                    state.log_event(
+                                        "browser_generated_script_separated",
+                                        f"Separated {script_cls.category} script ({script_cls.reason}): {redact_url(norm_asset)}",
+                                    )
+                                state.script_classifications.append(
+                                    {
+                                        "url": redact_url(norm_asset),
+                                        "category": script_cls.category,
+                                        "is_browser_generated": script_cls.is_browser_generated,
+                                        "reason": script_cls.reason,
+                                        "confidence": script_cls.confidence,
+                                        "target_path": raw_rel_path,
+                                    }
+                                )
                             rel_path = state.reserve_unique_relative_path(raw_rel_path, fetched.body)
+                            if state.script_classifications and art_type == ArtifactType.JAVASCRIPT.value:
+                                state.script_classifications[-1]["target_path"] = rel_path
                             art_id = state.save_source_artifact(
                                 relative_path=rel_path,
                                 content=fetched.body,
                                 artifact_type=art_type,
-                                provenance_type=ProvenanceType.DOWNLOADED.value,
+                                provenance_type=provenance,
                                 original_url=norm_asset,
                                 mime_type=ctype or None,
                                 http_status=fetched.status_code,
-                                index_in_fts=art_type in {ArtifactType.JAVASCRIPT.value, ArtifactType.STYLESHEET.value},
+                                is_excluded_from_analysis=is_browser_gen,
+                                index_in_fts=(
+                                    art_type in {ArtifactType.JAVASCRIPT.value, ArtifactType.STYLESHEET.value}
+                                    and not is_browser_gen
+                                ),
                             )
                             state.fetched_assets[norm_asset] = art_id
-                            if art_type in {ArtifactType.JAVASCRIPT.value, ArtifactType.STYLESHEET.value}:
+                            if art_type in {ArtifactType.JAVASCRIPT.value, ArtifactType.STYLESHEET.value} and not is_browser_gen:
                                 state.beautify_artifact(
                                     artifact_id=art_id,
                                     source_rel_path=rel_path,
                                     content=fetched.body,
                                     artifact_type=art_type,
                                 )
-                            if art_type == ArtifactType.JAVASCRIPT.value:
+                            if art_type == ArtifactType.JAVASCRIPT.value and not is_browser_gen:
                                 captured_js_queue.append(
                                     (art_id, norm_asset, fetched.body, fetched.headers, current_page_id)
                                 )
@@ -2417,7 +2706,19 @@ class PlaywrightCaptureEngine:
                     final_url = urlunsplit(urlsplit(page.url)[:4] + ("",))
                     state.visited_pages.add(final_url)
                     state.pages_visited_count += 1
-                    html_content = page.content().encode("utf-8")
+                    cleaned_html, stripped_scripts = strip_browser_injected_html_scripts(
+                        page.content(), page_url=final_url
+                    )
+                    if stripped_scripts:
+                        for entry in stripped_scripts:
+                            state.stripped_inline_scripts.append(
+                                {"page_url": redact_url(final_url), **entry}
+                            )
+                        state.log_event(
+                            "browser_injected_dom_stripped",
+                            f"Stripped {len(stripped_scripts)} browser/automation-injected <script> tag(s) from {redact_url(final_url)}",
+                        )
+                    html_content = cleaned_html.encode("utf-8")
                     title = page.title() or None
 
                     raw_page_rel = normalize_url_to_source_path(
@@ -2914,12 +3215,40 @@ class LiveCaptureService:
             "source/assets/images",
             "source/assets/fonts",
             "source/assets/other",
+            "source/browser-generated",
             "source/source-maps/raw",
             "source/source-maps/extracted",
             "source/routes",
             "source/api-endpoints",
         ):
             resolve_safe_path(state.version_root, folder).mkdir(parents=True, exist_ok=True)
+
+        app_scripts = [c for c in state.script_classifications if not c["is_browser_generated"]]
+        gen_scripts = [c for c in state.script_classifications if c["is_browser_generated"]]
+        classification_payload = json.dumps(
+            {
+                "project_version_id": state.version_id,
+                "summary": {
+                    "app_scripts_count": len(app_scripts),
+                    "browser_generated_scripts_count": len(gen_scripts),
+                    "stripped_inline_dom_scripts_count": len(state.stripped_inline_scripts),
+                },
+                "app_scripts": app_scripts,
+                "browser_generated_scripts": gen_scripts,
+                "stripped_inline_dom_scripts": state.stripped_inline_scripts,
+            },
+            indent=2,
+            sort_keys=True,
+        ).encode("utf-8")
+        state.save_source_artifact(
+            relative_path="source/browser-generated/classification-manifest.json",
+            content=classification_payload,
+            artifact_type=ArtifactType.MANIFEST.value,
+            provenance_type=ProvenanceType.INFERRED.value,
+            mime_type="application/json",
+            is_excluded_from_analysis=True,
+            index_in_fts=False,
+        )
 
         routes_payload = json.dumps(
             {

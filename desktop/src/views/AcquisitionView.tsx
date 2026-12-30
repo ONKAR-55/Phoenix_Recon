@@ -1,37 +1,80 @@
-import React, { useState } from 'react';
-import { FolderOpen, FileArchive, Globe, ShieldCheck, AlertTriangle } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import {
+  FolderOpen,
+  FileArchive,
+  Globe,
+  GitBranch,
+  ShieldCheck,
+  AlertTriangle,
+  Plus,
+  Layers,
+} from 'lucide-react';
 import type { PhoenixApiClient } from '../services/apiClient';
-import type { CaptureEngine, OriginType, ProjectSummary } from '../types/api';
+import type {
+  BackgroundTaskDTO,
+  CaptureEngine,
+  OriginType,
+  ProjectSummary,
+} from '../types/api';
+import { ProgressBar, Spinner } from '../components/Loaders';
+import { TaskStatusBadge } from '../components/Badges';
+
+export type AcquisitionTab = 'local' | 'live' | 'github';
 
 interface AcquisitionViewProps {
   api: PhoenixApiClient;
   projects: ProjectSummary[];
   selectedProject: ProjectSummary | null;
+  initialTab?: AcquisitionTab;
+  activeTasks?: BackgroundTaskDTO[];
   onProjectCreated: (project: ProjectSummary) => void;
   onTaskStarted: (taskId: string) => void;
 }
+
+const TAB_DEFAULT_ORIGIN: Record<AcquisitionTab, OriginType> = {
+  local: 'local_directory',
+  live: 'live_web',
+  github: 'git',
+};
 
 export const AcquisitionView: React.FC<AcquisitionViewProps> = ({
   api,
   projects,
   selectedProject,
+  initialTab = 'local',
+  activeTasks = [],
   onProjectCreated,
   onTaskStarted,
 }) => {
-  const [activeTab, setActiveTab] = useState<'source' | 'live'>('source');
+  const [activeTab, setActiveTab] = useState<AcquisitionTab>(initialTab);
   const [targetProjectId, setTargetProjectId] = useState<string>(selectedProject?.id ?? '');
+  const [showQuickCreate, setShowQuickCreate] = useState(false);
   const [newProjectName, setNewProjectName] = useState('');
   const [newProjectDesc, setNewProjectDesc] = useState('');
-  const [newProjectOrigin, setNewProjectOrigin] = useState<OriginType>('local_directory');
 
-  // Mode 1 state
-  const [sourceMode, setSourceMode] = useState<'local_directory' | 'zip' | 'git'>('local_directory');
-  const [sourceRef, setSourceRef] = useState('');
-  const [sourceLabel, setSourceLabel] = useState('');
+  useEffect(() => {
+    setActiveTab(initialTab);
+  }, [initialTab]);
+
+  useEffect(() => {
+    if (selectedProject?.id) {
+      setTargetProjectId(selectedProject.id);
+    }
+  }, [selectedProject?.id]);
+
+  // Local Project state (directory or ZIP)
+  const [localKind, setLocalKind] = useState<'local_directory' | 'zip'>('local_directory');
+  const [localPath, setLocalPath] = useState('');
+  const [localLabel, setLocalLabel] = useState('');
+
+  // GitHub / Git Repo state
+  const [repoUrl, setRepoUrl] = useState('https://github.com/');
   const [gitBranch, setGitBranch] = useState('');
+  const [gitLabel, setGitLabel] = useState('');
   const [cloneSubmodules, setCloneSubmodules] = useState(false);
+  const [fetchLfs, setFetchLfs] = useState(false);
 
-  // Mode 2 state (Live Capture Wizard)
+  // Live Application Capture state
   const [rootUrl, setRootUrl] = useState('https://');
   const [allowedHosts, setAllowedHosts] = useState('');
   const [hostsManuallyEdited, setHostsManuallyEdited] = useState(false);
@@ -58,11 +101,15 @@ export const AcquisitionView: React.FC<AcquisitionViewProps> = ({
 
   const effectiveProjectId = targetProjectId || selectedProject?.id || '';
 
+  const runningAcqTasks = activeTasks.filter(
+    (t) =>
+      (t.status === 'queued' || t.status === 'running' || t.status === 'cancelling') &&
+      (t.task_type === 'source_acquisition' || t.task_type === 'live_capture'),
+  );
+
   const handleRootUrlChange = (val: string) => {
     setRootUrl(val);
-    if (hostsManuallyEdited) {
-      return;
-    }
+    if (hostsManuallyEdited) return;
     try {
       const parsed = new URL(val);
       if (parsed.hostname) {
@@ -82,16 +129,19 @@ export const AcquisitionView: React.FC<AcquisitionViewProps> = ({
     setError(null);
     setSubmitting(true);
     try {
+      const originType: OriginType =
+        activeTab === 'local' ? localKind : TAB_DEFAULT_ORIGIN[activeTab];
       const created = await api.createProject({
         name: newProjectName.trim(),
         description: newProjectDesc.trim() || null,
-        origin_type: newProjectOrigin,
+        origin_type: originType,
       });
       onProjectCreated(created);
       setTargetProjectId(created.id);
       setNewProjectName('');
       setNewProjectDesc('');
-      setStatusMessage(`Created project "${created.name}" (${created.id}).`);
+      setShowQuickCreate(false);
+      setStatusMessage(`Created project "${created.name}".`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to create project.');
     } finally {
@@ -99,29 +149,29 @@ export const AcquisitionView: React.FC<AcquisitionViewProps> = ({
     }
   };
 
-  const handleBrowseSource = async () => {
+  const handleBrowseLocal = async () => {
     const bridge = window.phoenixBridge;
     if (!bridge) {
       setError('Native file dialog is available inside the Electron desktop shell.');
       return;
     }
-    if (sourceMode === 'local_directory') {
+    if (localKind === 'local_directory') {
       const dir = await bridge.selectDirectory();
-      if (dir) setSourceRef(dir);
-    } else if (sourceMode === 'zip') {
+      if (dir) setLocalPath(dir);
+    } else {
       const zip = await bridge.selectZipFile();
-      if (zip) setSourceRef(zip);
+      if (zip) setLocalPath(zip);
     }
   };
 
-  const handleSubmitSource = async (e: React.FormEvent) => {
+  const handleSubmitLocal = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!effectiveProjectId) {
-      setError('Select or create a project before starting acquisition.');
+      setError('Select or create a project before importing local files.');
       return;
     }
-    if (!sourceRef.trim()) {
-      setError('Source path or repository URL is required.');
+    if (!localPath.trim()) {
+      setError(localKind === 'zip' ? 'ZIP archive path is required.' : 'Local directory path is required.');
       return;
     }
     setError(null);
@@ -129,23 +179,52 @@ export const AcquisitionView: React.FC<AcquisitionViewProps> = ({
     setSubmitting(true);
     try {
       const res = await api.acquireSource(effectiveProjectId, {
-        mode: sourceMode,
-        source_ref: sourceRef.trim(),
-        label: sourceLabel.trim() || null,
-        options:
-          sourceMode === 'git'
-            ? {
-                branch: gitBranch.trim() || undefined,
-                clone_submodules: cloneSubmodules,
-              }
-            : undefined,
+        mode: localKind,
+        source_ref: localPath.trim(),
+        label: localLabel.trim() || null,
       });
       setStatusMessage(
-        `Source acquisition queued (task ${res.task_id}, version ${res.project_version_id}).`,
+        `Local import queued (task ${res.task_id.slice(0, 8)}, version ${res.project_version_id.slice(0, 8)}).`,
       );
       onTaskStarted(res.task_id);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to start source acquisition.');
+      setError(err instanceof Error ? err.message : 'Failed to start local import.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleSubmitGithub = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!effectiveProjectId) {
+      setError('Select or create a project before cloning a repository.');
+      return;
+    }
+    const cleanedUrl = repoUrl.trim();
+    if (!cleanedUrl || cleanedUrl === 'https://github.com/') {
+      setError('Enter a valid GitHub or Git repository URL.');
+      return;
+    }
+    setError(null);
+    setStatusMessage(null);
+    setSubmitting(true);
+    try {
+      const res = await api.acquireSource(effectiveProjectId, {
+        mode: 'git',
+        source_ref: cleanedUrl,
+        label: gitLabel.trim() || null,
+        options: {
+          branch: gitBranch.trim() || undefined,
+          clone_submodules: cloneSubmodules,
+          fetch_lfs: fetchLfs,
+        },
+      });
+      setStatusMessage(
+        `Repository clone queued (task ${res.task_id.slice(0, 8)}, version ${res.project_version_id.slice(0, 8)}).`,
+      );
+      onTaskStarted(res.task_id);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to start repository clone.');
     } finally {
       setSubmitting(false);
     }
@@ -200,7 +279,7 @@ export const AcquisitionView: React.FC<AcquisitionViewProps> = ({
         label: liveLabel.trim() || null,
       });
       setStatusMessage(
-        `Live reconstruction capture queued (task ${res.task_id}, version ${res.project_version_id}).`,
+        `Live reconstruction capture queued (task ${res.task_id.slice(0, 8)}, version ${res.project_version_id.slice(0, 8)}).`,
       );
       onTaskStarted(res.task_id);
     } catch (err) {
@@ -214,195 +293,270 @@ export const AcquisitionView: React.FC<AcquisitionViewProps> = ({
     <div>
       <div className="view-header">
         <div>
-          <h1 className="view-title">Acquisition</h1>
+          <h1 className="view-title">
+            {activeTab === 'local'
+              ? 'Local Project Acquisition'
+              : activeTab === 'live'
+                ? 'Live Application Capture'
+                : 'GitHub Repository Acquisition'}
+          </h1>
           <p className="view-subtitle">
-            Import source artifacts (Mode 1) or run a scoped, authorized live web reconstruction (Mode 2).
+            {activeTab === 'local'
+              ? 'Import source code from a local folder or ZIP archive without altering the original files.'
+              : activeTab === 'live'
+                ? 'Run an authorized, scoped browser reconstruction — browser-generated scripts are automatically separated from app code.'
+                : 'Clone an authorized GitHub or Git repository into an immutable project version for auditing.'}
           </p>
         </div>
       </div>
 
-      {error && <div className="alert alert-danger" role="alert">{error}</div>}
-      {statusMessage && <div className="alert alert-info">{statusMessage}</div>}
-
-      <div className="card" style={{ marginBottom: 14 }}>
-        <div className="grid-2">
+      {/* Separated 3-way acquisition mode cards */}
+      <div className="acq-mode-grid" role="tablist" aria-label="Acquisition mode">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'local'}
+          className={`acq-mode-card ${activeTab === 'local' ? 'active' : ''}`}
+          onClick={() => {
+            setActiveTab('local');
+            setError(null);
+            setStatusMessage(null);
+          }}
+        >
+          <div className="acq-mode-icon">
+            <FolderOpen size={18} />
+          </div>
           <div>
-            <h2 className="card-title">Target Project</h2>
-            <div className="form-field">
-              <label className="form-label" htmlFor="acq-project-select">
-                Select Existing Project
-              </label>
-              <select
-                id="acq-project-select"
-                className="select"
-                value={effectiveProjectId}
-                onChange={(e) => setTargetProjectId(e.target.value)}
-              >
-                <option value="">-- Choose a project --</option>
-                {projects.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.name} ({p.origin_type})
-                  </option>
-                ))}
-              </select>
+            <div style={{ fontWeight: 700, fontSize: 13 }}>Local Project</div>
+            <div style={{ color: 'var(--text-secondary)', fontSize: 12, marginTop: 2 }}>
+              Directory or ZIP archive import
             </div>
           </div>
+        </button>
 
-          <form onSubmit={handleCreateProject}>
-            <h2 className="card-title">Or Create New Project</h2>
-            <div className="row-flex" style={{ marginBottom: 8 }}>
-              <input
-                aria-label="New project name"
-                className="input"
-                style={{ flex: 1 }}
-                placeholder="Project name"
-                value={newProjectName}
-                onChange={(e) => setNewProjectName(e.target.value)}
-              />
-              <select
-                aria-label="New project origin"
-                className="select"
-                style={{ width: 165 }}
-                value={newProjectOrigin}
-                onChange={(e) => setNewProjectOrigin(e.target.value as OriginType)}
-              >
-                <option value="local_directory">Local Directory</option>
-                <option value="zip">ZIP Archive</option>
-                <option value="git">Git Repository</option>
-                <option value="live_web">Live Web Reconstruction</option>
-              </select>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'live'}
+          className={`acq-mode-card ${activeTab === 'live' ? 'active' : ''}`}
+          onClick={() => {
+            setActiveTab('live');
+            setError(null);
+            setStatusMessage(null);
+          }}
+        >
+          <div className="acq-mode-icon">
+            <Globe size={18} />
+          </div>
+          <div>
+            <div style={{ fontWeight: 700, fontSize: 13 }}>Live Application</div>
+            <div style={{ color: 'var(--text-secondary)', fontSize: 12, marginTop: 2 }}>
+              Scoped URL capture & reconstruction
             </div>
+          </div>
+        </button>
+
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'github'}
+          className={`acq-mode-card ${activeTab === 'github' ? 'active' : ''}`}
+          onClick={() => {
+            setActiveTab('github');
+            setError(null);
+            setStatusMessage(null);
+          }}
+        >
+          <div className="acq-mode-icon">
+            <GitBranch size={18} />
+          </div>
+          <div>
+            <div style={{ fontWeight: 700, fontSize: 13 }}>GitHub Repo</div>
+            <div style={{ color: 'var(--text-secondary)', fontSize: 12, marginTop: 2 }}>
+              Clone Git / GitHub repository
+            </div>
+          </div>
+        </button>
+      </div>
+
+      {error && <div className="alert alert-danger" role="alert">{error}</div>}
+      {statusMessage && <div className="alert alert-success">{statusMessage}</div>}
+
+      {/* Inline live progress banner when an acquisition task is running */}
+      {runningAcqTasks.length > 0 && (
+        <div className="card" style={{ marginBottom: 14, borderColor: 'var(--accent-border)' }}>
+          <div className="space-between" style={{ marginBottom: 8 }}>
             <div className="row-flex">
-              <input
-                aria-label="New project description"
-                className="input"
-                style={{ flex: 1 }}
-                placeholder="Optional description"
-                value={newProjectDesc}
-                onChange={(e) => setNewProjectDesc(e.target.value)}
-              />
-              <button type="submit" className="btn btn-primary" disabled={submitting}>
-                Create Project
-              </button>
+              <Spinner size="sm" label="Acquisition running" />
+              <strong>Active Acquisition ({runningAcqTasks.length})</strong>
             </div>
-          </form>
+          </div>
+          {runningAcqTasks.map((t) => (
+            <div key={t.id} style={{ marginBottom: 8 }}>
+              <div className="space-between" style={{ fontSize: 12, marginBottom: 4 }}>
+                <span className="row-flex">
+                  <TaskStatusBadge status={t.status} />
+                  <span>{t.message || t.task_type}</span>
+                </span>
+                <span className="mono">{t.progress_percent}%</span>
+              </div>
+              <ProgressBar
+                value={t.progress_percent}
+                indeterminate={t.status === 'queued' || t.progress_percent === 0}
+                animated={t.status === 'running'}
+                label={`Task ${t.id} progress`}
+              />
+            </div>
+          ))}
         </div>
+      )}
+
+      {/* Target project selector + quick create */}
+      <div className="card" style={{ marginBottom: 14 }}>
+        <div className="space-between" style={{ flexWrap: 'wrap', gap: 12 }}>
+          <div style={{ flex: 1, minWidth: 260 }}>
+            <label className="form-label" htmlFor="acq-project-select">
+              Target Project Workspace
+            </label>
+            <select
+              id="acq-project-select"
+              className="select"
+              style={{ marginTop: 4 }}
+              value={effectiveProjectId}
+              onChange={(e) => setTargetProjectId(e.target.value)}
+            >
+              <option value="">-- Choose a project --</option>
+              {projects.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name} ({p.origin_type})
+                </option>
+              ))}
+            </select>
+          </div>
+          <button
+            type="button"
+            className="btn"
+            style={{ alignSelf: 'flex-end' }}
+            onClick={() => setShowQuickCreate((prev) => !prev)}
+          >
+            <Plus size={14} /> {showQuickCreate ? 'Hide New Project Form' : 'Quick Create Project'}
+          </button>
+        </div>
+
+        {showQuickCreate && (
+          <form
+            onSubmit={handleCreateProject}
+            style={{
+              marginTop: 12,
+              paddingTop: 12,
+              borderTop: '1px solid var(--border-subtle)',
+            }}
+          >
+            <div className="grid-2">
+              <div className="form-field">
+                <label className="form-label" htmlFor="acq-new-proj-name">New Project Name</label>
+                <input
+                  id="acq-new-proj-name"
+                  className="input"
+                  placeholder="Project name"
+                  value={newProjectName}
+                  onChange={(e) => setNewProjectName(e.target.value)}
+                />
+              </div>
+              <div className="form-field">
+                <label className="form-label" htmlFor="acq-new-proj-desc">Description (Optional)</label>
+                <input
+                  id="acq-new-proj-desc"
+                  className="input"
+                  placeholder="Engagement notes"
+                  value={newProjectDesc}
+                  onChange={(e) => setNewProjectDesc(e.target.value)}
+                />
+              </div>
+            </div>
+            <button type="submit" className="btn btn-primary btn-sm" disabled={submitting}>
+              {submitting ? <Spinner size="sm" /> : <Plus size={13} />} Create Project
+            </button>
+          </form>
+        )}
       </div>
 
-      <div className="tabs">
-        <button
-          type="button"
-          className={`tab-btn ${activeTab === 'source' ? 'active' : ''}`}
-          onClick={() => setActiveTab('source')}
-        >
-          Mode 1: Git / ZIP / Local Directory
-        </button>
-        <button
-          type="button"
-          className={`tab-btn ${activeTab === 'live' ? 'active' : ''}`}
-          onClick={() => setActiveTab('live')}
-        >
-          Mode 2: Live URL Capture Wizard
-        </button>
-      </div>
-
-      {activeTab === 'source' ? (
-        <form className="card" onSubmit={handleSubmitSource}>
+      {/* PANEL 1: LOCAL PROJECT */}
+      {activeTab === 'local' && (
+        <form className="card view-enter" onSubmit={handleSubmitLocal}>
           <div className="alert alert-info">
-            Mode 1 marks acquired artifacts as <strong>imported</strong> supplied source material and preserves original files unmodified.
+            <Layers size={14} style={{ verticalAlign: 'text-bottom', marginRight: 6 }} />
+            <strong>Local Import:</strong> Preserves your original files unmodified inside an immutable project version. ZIP archives are safely validated against path traversal and archive bombs.
           </div>
 
-          <div className="grid-2">
-            <div className="form-field">
-              <label className="form-label" htmlFor="source-mode">Acquisition Source Type</label>
-              <select
-                id="source-mode"
-                className="select"
-                value={sourceMode}
-                onChange={(e) => setSourceMode(e.target.value as 'local_directory' | 'zip' | 'git')}
-              >
-                <option value="local_directory">Local Directory</option>
-                <option value="zip">ZIP Archive</option>
-                <option value="git">Git Repository</option>
-              </select>
-            </div>
-
-            <div className="form-field">
-              <label className="form-label" htmlFor="source-label">Version Label (Optional)</label>
-              <input
-                id="source-label"
-                className="input"
-                placeholder="e.g. baseline-v1"
-                value={sourceLabel}
-                onChange={(e) => setSourceLabel(e.target.value)}
-              />
-            </div>
+          <div className="tabs" style={{ marginBottom: 14 }}>
+            <button
+              type="button"
+              className={`tab-btn ${localKind === 'local_directory' ? 'active' : ''}`}
+              onClick={() => {
+                setLocalKind('local_directory');
+                setLocalPath('');
+              }}
+            >
+              <FolderOpen size={14} /> Local Directory
+            </button>
+            <button
+              type="button"
+              className={`tab-btn ${localKind === 'zip' ? 'active' : ''}`}
+              onClick={() => {
+                setLocalKind('zip');
+                setLocalPath('');
+              }}
+            >
+              <FileArchive size={14} /> ZIP Archive
+            </button>
           </div>
 
           <div className="form-field">
-            <label className="form-label" htmlFor="source-ref">
-              {sourceMode === 'git'
-                ? 'Repository URL / Local Git Path'
-                : sourceMode === 'zip'
-                  ? 'ZIP File Path'
-                  : 'Directory Path'}
+            <label className="form-label" htmlFor="local-source-ref">
+              {localKind === 'zip' ? 'ZIP Archive File Path' : 'Local Project Directory Path'}
             </label>
             <div className="row-flex">
               <input
-                id="source-ref"
+                id="local-source-ref"
                 className="input"
                 style={{ flex: 1 }}
                 placeholder={
-                  sourceMode === 'git' ? 'https://example.org/repo.git' : 'C:\\path\\to\\source'
+                  localKind === 'zip'
+                    ? 'E:\\samples\\target-app.zip'
+                    : 'E:\\projects\\target-app'
                 }
-                value={sourceRef}
-                onChange={(e) => setSourceRef(e.target.value)}
+                value={localPath}
+                onChange={(e) => setLocalPath(e.target.value)}
               />
-              {sourceMode !== 'git' && (
-                <button type="button" className="btn" onClick={handleBrowseSource}>
-                  {sourceMode === 'zip' ? <FileArchive size={14} /> : <FolderOpen size={14} />}
-                  Browse
-                </button>
-              )}
+              <button type="button" className="btn" onClick={handleBrowseLocal}>
+                {localKind === 'zip' ? <FileArchive size={14} /> : <FolderOpen size={14} />}
+                Browse
+              </button>
             </div>
           </div>
 
-          {sourceMode === 'git' && (
-            <div className="grid-2">
-              <div className="form-field">
-                <label className="form-label" htmlFor="git-branch">Branch / Tag (Optional)</label>
-                <input
-                  id="git-branch"
-                  className="input"
-                  placeholder="main"
-                  value={gitBranch}
-                  onChange={(e) => setGitBranch(e.target.value)}
-                />
-              </div>
-              <div className="form-field" style={{ justifyContent: 'flex-end' }}>
-                <label className="checkbox-row">
-                  <input
-                    type="checkbox"
-                    checked={cloneSubmodules}
-                    onChange={(e) => setCloneSubmodules(e.target.checked)}
-                  />
-                  <span>Clone Git submodules</span>
-                </label>
-              </div>
-            </div>
-          )}
+          <div className="form-field" style={{ maxWidth: 360 }}>
+            <label className="form-label" htmlFor="local-label">Version Label (Optional)</label>
+            <input
+              id="local-label"
+              className="input"
+              placeholder="e.g. local-baseline-v1"
+              value={localLabel}
+              onChange={(e) => setLocalLabel(e.target.value)}
+            />
+          </div>
 
           <button type="submit" className="btn btn-primary" disabled={submitting}>
-            Start Source Acquisition
+            {submitting ? <Spinner size="sm" /> : localKind === 'zip' ? <FileArchive size={14} /> : <FolderOpen size={14} />}
+            {submitting ? 'Starting Import…' : localKind === 'zip' ? 'Import ZIP Archive' : 'Import Local Directory'}
           </button>
         </form>
-      ) : (
-        <form className="card" onSubmit={handleSubmitLive}>
-          <div className="alert alert-info">
-            <Globe size={14} style={{ verticalAlign: 'text-bottom', marginRight: 6 }} />
-            <strong>Live Web Reconstruction Notice:</strong> Live capture collects publicly exposed client-side HTML, JS, CSS, assets, source maps, and observed traffic metadata only. It does not recover private server-side source code.
-          </div>
+      )}
 
+      {/* PANEL 2: LIVE APPLICATION */}
+      {activeTab === 'live' && (
+        <form className="card view-enter" onSubmit={handleSubmitLive}>
           <div className="grid-2">
             <div className="form-field">
               <label className="form-label" htmlFor="live-root-url">Root Target URL</label>
@@ -631,7 +785,80 @@ export const AcquisitionView: React.FC<AcquisitionViewProps> = ({
             className="btn btn-primary"
             disabled={submitting || !authorizationConfirmed}
           >
-            Start Live Capture
+            {submitting ? <Spinner size="sm" /> : <Globe size={14} />}
+            {submitting ? 'Starting Capture…' : 'Start Live Capture'}
+          </button>
+        </form>
+      )}
+
+      {/* PANEL 3: GITHUB / GIT REPO */}
+      {activeTab === 'github' && (
+        <form className="card view-enter" onSubmit={handleSubmitGithub}>
+          <div className="alert alert-info">
+            <GitBranch size={14} style={{ verticalAlign: 'text-bottom', marginRight: 6 }} />
+            <strong>GitHub / Git Clone:</strong> Clones repositories safely with shell execution disabled and never executes project scripts or lifecycle hooks.
+          </div>
+
+          <div className="form-field">
+            <label className="form-label" htmlFor="git-repo-url">
+              GitHub / Git Repository URL
+            </label>
+            <input
+              id="git-repo-url"
+              className="input mono"
+              placeholder="https://github.com/org/repository.git"
+              value={repoUrl}
+              onChange={(e) => setRepoUrl(e.target.value)}
+            />
+          </div>
+
+          <div className="grid-2">
+            <div className="form-field">
+              <label className="form-label" htmlFor="git-branch">Branch / Tag (Optional)</label>
+              <input
+                id="git-branch"
+                className="input"
+                placeholder="main"
+                value={gitBranch}
+                onChange={(e) => setGitBranch(e.target.value)}
+              />
+            </div>
+
+            <div className="form-field">
+              <label className="form-label" htmlFor="git-label">Version Label (Optional)</label>
+              <input
+                id="git-label"
+                className="input"
+                placeholder="e.g. main-audit-v1"
+                value={gitLabel}
+                onChange={(e) => setGitLabel(e.target.value)}
+              />
+            </div>
+          </div>
+
+          <div className="grid-2" style={{ marginBottom: 14 }}>
+            <label className="checkbox-row">
+              <input
+                type="checkbox"
+                checked={cloneSubmodules}
+                onChange={(e) => setCloneSubmodules(e.target.checked)}
+              />
+              <span>Clone Git submodules</span>
+            </label>
+
+            <label className="checkbox-row">
+              <input
+                type="checkbox"
+                checked={fetchLfs}
+                onChange={(e) => setFetchLfs(e.target.checked)}
+              />
+              <span>Fetch Git LFS objects (if available)</span>
+            </label>
+          </div>
+
+          <button type="submit" className="btn btn-primary" disabled={submitting}>
+            {submitting ? <Spinner size="sm" /> : <GitBranch size={14} />}
+            {submitting ? 'Cloning Repository…' : 'Clone & Acquire Repository'}
           </button>
         </form>
       )}

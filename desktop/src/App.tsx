@@ -1,7 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  FolderKanban,
   LayoutDashboard,
-  Download,
+  FolderOpen,
+  Globe,
+  GitBranch,
   FolderTree,
   Code2,
   Route,
@@ -14,6 +17,8 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Shield,
+  Sun,
+  Moon,
   type LucideIcon,
 } from 'lucide-react';
 import { PhoenixApiClient } from './services/apiClient';
@@ -24,6 +29,8 @@ import type {
 } from './types/api';
 import { OriginBadge, Badge } from './components/Badges';
 import { TaskMonitor } from './components/TaskMonitor';
+import { ToastHost, type ToastItem } from './components/Loaders';
+import { ProjectsLauncherView } from './views/ProjectsLauncherView';
 import { DashboardView } from './views/DashboardView';
 import { AcquisitionView } from './views/AcquisitionView';
 import { ProjectExplorerView } from './views/ProjectExplorerView';
@@ -37,8 +44,11 @@ import { ReportsView } from './views/ReportsView';
 import { SettingsView } from './views/SettingsView';
 
 type ViewId =
+  | 'projects'
   | 'dashboard'
-  | 'acquisition'
+  | 'acquire-local'
+  | 'acquire-live'
+  | 'acquire-github'
   | 'explorer'
   | 'symbols'
   | 'endpoints'
@@ -49,23 +59,73 @@ type ViewId =
   | 'reports'
   | 'settings';
 
-const NAV_ITEMS: Array<{ id: ViewId; label: string; icon: LucideIcon }> = [
-  { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
-  { id: 'acquisition', label: 'Acquisition', icon: Download },
-  { id: 'explorer', label: 'Project Explorer', icon: FolderTree },
-  { id: 'symbols', label: 'Functions & Symbols', icon: Code2 },
-  { id: 'endpoints', label: 'Endpoints & Auth Diff', icon: Route },
-  { id: 'callgraph', label: 'Call Graph', icon: GitFork },
-  { id: 'audit', label: 'Security Audit', icon: ShieldAlert },
-  { id: 'dependencies', label: 'Dependencies', icon: Package },
-  { id: 'agent', label: 'AI Agent / MCP', icon: Bot },
-  { id: 'reports', label: 'Reports', icon: FileText },
-  { id: 'settings', label: 'Settings', icon: Settings },
+type ThemeMode = 'dark' | 'light';
+
+interface NavGroup {
+  label: string;
+  items: Array<{ id: ViewId; label: string; icon: LucideIcon }>;
+}
+
+const NAV_GROUPS: NavGroup[] = [
+  {
+    label: 'Workspace',
+    items: [
+      { id: 'projects', label: 'Projects', icon: FolderKanban },
+      { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
+    ],
+  },
+  {
+    label: 'Code Acquisition',
+    items: [
+      { id: 'acquire-local', label: 'Local Project', icon: FolderOpen },
+      { id: 'acquire-live', label: 'Live Application', icon: Globe },
+      { id: 'acquire-github', label: 'GitHub Repo', icon: GitBranch },
+    ],
+  },
+  {
+    label: 'Inspection',
+    items: [
+      { id: 'explorer', label: 'Project Explorer', icon: FolderTree },
+      { id: 'symbols', label: 'Functions & Symbols', icon: Code2 },
+      { id: 'endpoints', label: 'Endpoints & Auth Diff', icon: Route },
+      { id: 'callgraph', label: 'Call Graph', icon: GitFork },
+      { id: 'audit', label: 'Security Audit', icon: ShieldAlert },
+      { id: 'dependencies', label: 'Dependencies', icon: Package },
+      { id: 'agent', label: 'AI Agent / MCP', icon: Bot },
+      { id: 'reports', label: 'Reports', icon: FileText },
+      { id: 'settings', label: 'Settings', icon: Settings },
+    ],
+  },
 ];
 
+const THEME_STORAGE_KEY = 'phoenix-recon-theme';
+
+function loadInitialTheme(): ThemeMode {
+  try {
+    const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
+    return saved === 'light' ? 'light' : 'dark';
+  } catch {
+    return 'dark';
+  }
+}
+
 export const App: React.FC = () => {
-  const [activeView, setActiveView] = useState<ViewId>('dashboard');
+  const [activeView, setActiveView] = useState<ViewId>('projects');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [theme, setTheme] = useState<ThemeMode>(loadInitialTheme);
+
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', theme);
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+    } catch {
+      // Ignore storage errors
+    }
+  }, [theme]);
+
+  const toggleTheme = useCallback(() => {
+    setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
+  }, []);
 
   const api = useMemo(
     () =>
@@ -84,6 +144,7 @@ export const App: React.FC = () => {
   const [healthStatus, setHealthStatus] = useState<{ status: string; version: string } | null>(null);
 
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
+  const [loadingProjects, setLoadingProjects] = useState(false);
   const [selectedProjectId, setSelectedProjectId] = useState<string>('');
   const [versions, setVersions] = useState<ProjectVersion[]>([]);
   const [selectedVersionId, setSelectedVersionId] = useState<string>('');
@@ -91,6 +152,19 @@ export const App: React.FC = () => {
   const [jumpTarget, setJumpTarget] = useState<{ path: string; line?: number | null } | null>(
     null,
   );
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+
+  const pushToast = useCallback((tone: ToastItem['tone'], message: string) => {
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    setToasts((prev) => [...prev.slice(-3), { id, tone, message }]);
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 4200);
+  }, []);
+
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
 
   const checkHealth = useCallback(async () => {
     if (!api.getBaseUrl() && !window.phoenixBridge?.apiRequest) {
@@ -107,16 +181,20 @@ export const App: React.FC = () => {
 
   const refreshProjects = useCallback(async () => {
     if ((!api.getBaseUrl() && !window.phoenixBridge?.apiRequest) || !api.hasToken()) return;
+    setLoadingProjects(true);
     try {
       const res = await api.listProjects();
       setProjects(res.projects);
-      if (res.projects.length > 0 && !selectedProjectId) {
-        setSelectedProjectId(res.projects[0].id);
-      }
+      setSelectedProjectId((prev) => {
+        if (prev && res.projects.some((p) => p.id === prev)) return prev;
+        return '';
+      });
     } catch {
       // Handled by individual views
+    } finally {
+      setLoadingProjects(false);
     }
-  }, [api, selectedProjectId]);
+  }, [api]);
 
   const refreshTasks = useCallback(async () => {
     if ((!api.getBaseUrl() && !window.phoenixBridge?.apiRequest) || !api.hasToken()) return;
@@ -127,6 +205,35 @@ export const App: React.FC = () => {
       // Ignore transient polling errors
     }
   }, [api]);
+
+  const refreshProjectVersions = useCallback(
+    async (projectId: string) => {
+      if (!projectId || (!api.getBaseUrl() && !window.phoenixBridge?.apiRequest) || !api.hasToken()) {
+        setVersions([]);
+        setSelectedVersionId('');
+        return;
+      }
+      try {
+        const res = await api.getProject(projectId);
+        setVersions(res.versions);
+        if (res.versions.length > 0) {
+          const preferred =
+            res.project.default_version_id &&
+            res.versions.some((v) => v.id === res.project.default_version_id)
+              ? res.project.default_version_id
+              : res.versions[0].id;
+          setSelectedVersionId((prev) =>
+            prev && res.versions.some((v) => v.id === prev) ? prev : preferred,
+          );
+        } else {
+          setSelectedVersionId('');
+        }
+      } catch {
+        setVersions([]);
+      }
+    },
+    [api],
+  );
 
   useEffect(() => {
     const initBridge = async () => {
@@ -157,32 +264,10 @@ export const App: React.FC = () => {
   }, [connectionReady, checkHealth, refreshProjects, refreshTasks]);
 
   useEffect(() => {
-    if (!selectedProjectId || (!api.getBaseUrl() && !window.phoenixBridge?.apiRequest) || !api.hasToken()) {
-      setVersions([]);
-      setSelectedVersionId('');
-      return;
-    }
-    void api
-      .getProject(selectedProjectId)
-      .then((res) => {
-        setVersions(res.versions);
-        if (res.versions.length > 0) {
-          const preferred =
-            res.project.default_version_id &&
-            res.versions.some((v) => v.id === res.project.default_version_id)
-              ? res.project.default_version_id
-              : res.versions[0].id;
-          setSelectedVersionId(preferred);
-        } else {
-          setSelectedVersionId('');
-        }
-      })
-      .catch(() => {
-        setVersions([]);
-      });
-  }, [api, selectedProjectId]);
+    void refreshProjectVersions(selectedProjectId);
+  }, [selectedProjectId, refreshProjectVersions]);
 
-  // Poll active tasks gently every 2.5s
+  // Poll active tasks every 1.8s for smoother progress bars
   useEffect(() => {
     const hasActive = tasks.some(
       (t) => t.status === 'queued' || t.status === 'running' || t.status === 'cancelling',
@@ -190,9 +275,12 @@ export const App: React.FC = () => {
     if (!hasActive) return;
     const timer = setInterval(() => {
       void refreshTasks();
-    }, 2500);
+      if (selectedProjectId) {
+        void refreshProjectVersions(selectedProjectId);
+      }
+    }, 1800);
     return () => clearInterval(timer);
-  }, [tasks, refreshTasks]);
+  }, [tasks, refreshTasks, selectedProjectId, refreshProjectVersions]);
 
   const selectedProject = useMemo(
     () => projects.find((p) => p.id === selectedProjectId) ?? null,
@@ -212,9 +300,10 @@ export const App: React.FC = () => {
   const handleCancelTask = async (taskId: string) => {
     try {
       await api.cancelTask(taskId);
+      pushToast('info', 'Cancellation requested.');
       await refreshTasks();
     } catch {
-      // Ignore cancel errors
+      pushToast('danger', 'Failed to cancel task.');
     }
   };
 
@@ -222,63 +311,81 @@ export const App: React.FC = () => {
     void checkHealth();
     void refreshProjects();
     void refreshTasks();
+    if (selectedProjectId) {
+      void refreshProjectVersions(selectedProjectId);
+    }
   };
 
+  const originToAcquireView = (origin: ProjectSummary['origin_type']): ViewId => {
+    if (origin === 'live_web') return 'acquire-live';
+    if (origin === 'git') return 'acquire-github';
+    return 'acquire-local';
+  };
+
+  const isLauncher = activeView === 'projects';
+  const acquireTabForView: 'local' | 'live' | 'github' | null =
+    activeView === 'acquire-local'
+      ? 'local'
+      : activeView === 'acquire-live'
+        ? 'live'
+        : activeView === 'acquire-github'
+          ? 'github'
+          : null;
+
   return (
-    <div className={`app-shell ${sidebarCollapsed ? 'sidebar-collapsed' : ''}`}>
+    <div
+      className={`app-shell ${isLauncher ? 'launcher-mode' : sidebarCollapsed ? 'sidebar-collapsed' : ''}`}
+    >
+      {/* Clean topbar: NO app version, NO project selector dropdown */}
       <header className="topbar">
         <div className="topbar-left">
+          {!isLauncher && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              aria-label={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+              onClick={() => setSidebarCollapsed((prev) => !prev)}
+            >
+              {sidebarCollapsed ? <PanelLeftOpen size={15} /> : <PanelLeftClose size={15} />}
+            </button>
+          )}
+
           <button
             type="button"
-            className="btn btn-sm"
-            aria-label={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
-            onClick={() => setSidebarCollapsed((prev) => !prev)}
+            className="brand-btn"
+            onClick={() => setActiveView('projects')}
+            title="Go to Projects starting page"
           >
-            {sidebarCollapsed ? <PanelLeftOpen size={15} /> : <PanelLeftClose size={15} />}
-          </button>
-
-          <div className="brand">
-            <Shield size={18} color="#22d3ee" />
-            <span>
+            <span className="brand-icon-wrap">
+              <Shield size={16} />
+            </span>
+            <span className="brand">
               Phoenix <span className="brand-accent">Recon</span>
             </span>
-          </div>
+          </button>
 
-          <select
-            aria-label="Active project"
-            className="select"
-            style={{ width: 210 }}
-            value={selectedProjectId}
-            onChange={(e) => setSelectedProjectId(e.target.value)}
-          >
-            <option value="">-- Select Project --</option>
-            {projects.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.name}
-              </option>
-            ))}
-          </select>
-
-          <select
-            aria-label="Active version"
-            className="select"
-            style={{ width: 170 }}
-            value={selectedVersionId}
-            onChange={(e) => setSelectedVersionId(e.target.value)}
-            disabled={versions.length === 0}
-          >
-            <option value="">-- Version --</option>
-            {versions.map((v) => (
-              <option key={v.id} value={v.id}>
-                v{v.version_number} {v.label ? `(${v.label})` : ''}
-              </option>
-            ))}
-          </select>
+          {!isLauncher && selectedProject && (
+            <span
+              style={{
+                color: 'var(--text-secondary)',
+                fontSize: 12,
+                paddingLeft: 10,
+                borderLeft: '1px solid var(--border-subtle)',
+                whiteSpace: 'nowrap',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                maxWidth: 280,
+              }}
+              title={selectedProject.name}
+            >
+              {selectedProject.name}
+            </span>
+          )}
         </div>
 
         <div className="topbar-right">
-          {selectedProject && <OriginBadge origin={selectedProject.origin_type} />}
-          {selectedVersion && (
+          {!isLauncher && selectedProject && <OriginBadge origin={selectedProject.origin_type} />}
+          {!isLauncher && selectedVersion && (
             <Badge
               tone={
                 selectedVersion.completeness_status === 'complete'
@@ -291,143 +398,209 @@ export const App: React.FC = () => {
               {selectedVersion.completeness_status}
             </Badge>
           )}
+
+          <button
+            type="button"
+            className="theme-toggle"
+            onClick={toggleTheme}
+            aria-label={`Switch to ${theme === 'dark' ? 'day' : 'night'} theme`}
+            title={`Switch to ${theme === 'dark' ? 'Day' : 'Night'} theme`}
+          >
+            {theme === 'dark' ? <Sun size={14} /> : <Moon size={14} />}
+            <span>{theme === 'dark' ? 'Day' : 'Night'}</span>
+          </button>
+
           <Badge tone={healthStatus ? 'success' : 'muted'}>
+            <span className={`status-dot ${healthStatus ? 'online' : 'offline'}`} />
             {healthStatus ? 'Backend Ready' : 'Offline'}
           </Badge>
         </div>
       </header>
 
-      <nav className="sidebar" aria-label="Workspace navigation">
-        {NAV_ITEMS.map((item) => {
-          const Icon = item.icon;
-          const isActive = activeView === item.id;
-          return (
-            <button
-              key={item.id}
-              type="button"
-              className={`nav-item ${isActive ? 'active' : ''}`}
-              title={item.label}
-              onClick={() => setActiveView(item.id)}
-            >
-              <Icon size={16} />
-              {!sidebarCollapsed && <span>{item.label}</span>}
-            </button>
-          );
-        })}
-      </nav>
+      {!isLauncher && (
+        <nav className="sidebar" aria-label="Workspace navigation">
+          {NAV_GROUPS.map((group, gIdx) => (
+            <React.Fragment key={group.label}>
+              {gIdx > 0 && <div className="sidebar-divider" />}
+              {!sidebarCollapsed && (
+                <div className="sidebar-section-label">{group.label}</div>
+              )}
+              {group.items.map((item) => {
+                const Icon = item.icon;
+                const isActive = activeView === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    className={`nav-item ${isActive ? 'active' : ''}`}
+                    title={item.label}
+                    onClick={() => setActiveView(item.id)}
+                  >
+                    <Icon size={16} />
+                    {!sidebarCollapsed && <span>{item.label}</span>}
+                  </button>
+                );
+              })}
+            </React.Fragment>
+          ))}
+        </nav>
+      )}
 
       <main className="main-workspace">
-        {selectedProject?.origin_type === 'live_web' && (
+        {!isLauncher && selectedProject?.origin_type === 'live_web' && (
           <div className="provenance-banner">
             <span>
-              <strong>Live Web Reconstruction:</strong> Organized artifacts reflect publicly exposed client-side resources (HTML, JS, CSS, assets, valid source maps) and observed requests only — private server source code is not reconstructed.
+              <strong>Live Web Reconstruction:</strong> Organized artifacts reflect publicly exposed client-side resources (HTML, JS, CSS, assets, valid source maps) and observed requests only — browser-generated scripts are separated under <span className="mono">source/browser-generated/</span> and private server source code is not reconstructed.
             </span>
           </div>
         )}
 
         <div className="view-scroll">
-          {activeView === 'dashboard' && (
-            <DashboardView
-              api={api}
-              projects={projects}
-              selectedProject={selectedProject}
-              versions={versions}
-              selectedVersion={selectedVersion}
-              tasks={tasks}
-              onRefreshAll={handleRefreshAll}
-              onNavigate={(view) => setActiveView(view as ViewId)}
-            />
-          )}
-          {activeView === 'acquisition' && (
-            <AcquisitionView
-              api={api}
-              projects={projects}
-              selectedProject={selectedProject}
-              onProjectCreated={(created) => {
-                setProjects((prev) => [created, ...prev]);
-                setSelectedProjectId(created.id);
-              }}
-              onTaskStarted={() => {
-                void refreshTasks();
-                void refreshProjects();
-              }}
-            />
-          )}
-          {activeView === 'explorer' && (
-            <ProjectExplorerView
-              api={api}
-              project={selectedProject}
-              version={selectedVersion}
-              initialJumpTarget={jumpTarget}
-              onJumpConsumed={() => setJumpTarget(null)}
-            />
-          )}
-          {activeView === 'symbols' && (
-            <SymbolsView
-              api={api}
-              project={selectedProject}
-              version={selectedVersion}
-              onJumpToSource={handleJumpToSource}
-            />
-          )}
-          {activeView === 'endpoints' && (
-            <EndpointsView
-              api={api}
-              project={selectedProject}
-              version={selectedVersion}
-            />
-          )}
-          {activeView === 'callgraph' && (
-            <CallGraphView
-              api={api}
-              project={selectedProject}
-              version={selectedVersion}
-              onJumpToSource={handleJumpToSource}
-            />
-          )}
-          {activeView === 'audit' && (
-            <AuditWorkspaceView
-              api={api}
-              project={selectedProject}
-              version={selectedVersion}
-              onJumpToSource={handleJumpToSource}
-            />
-          )}
-          {activeView === 'dependencies' && (
-            <DependenciesView
-              api={api}
-              project={selectedProject}
-              version={selectedVersion}
-            />
-          )}
-          {activeView === 'agent' && (
-            <AgentInspectorView
-              api={api}
-              project={selectedProject}
-              version={selectedVersion}
-              onJumpToSource={handleJumpToSource}
-            />
-          )}
-          {activeView === 'reports' && (
-            <ReportsView
-              api={api}
-              project={selectedProject}
-              version={selectedVersion}
-            />
-          )}
-          {activeView === 'settings' && (
-            <SettingsView
-              api={api}
-              connectionMode={connectionMode}
-              platform={platform}
-              healthStatus={healthStatus}
-              onUpdateConnection={(url, token) => {
-                api.updateConnection(url, token);
-                handleRefreshAll();
-              }}
-              onCheckHealth={() => void checkHealth()}
-            />
-          )}
+          <div key={activeView} className="view-enter">
+            {activeView === 'projects' && (
+              <ProjectsLauncherView
+                api={api}
+                projects={projects}
+                selectedProjectId={selectedProjectId}
+                loading={loadingProjects}
+                appVersion={healthStatus?.version ?? '1.0.0'}
+                backendOnline={Boolean(healthStatus)}
+                theme={theme}
+                onToggleTheme={toggleTheme}
+                onRefresh={() => void refreshProjects()}
+                onSelectProject={(proj, dest = 'dashboard') => {
+                  setSelectedProjectId(proj.id);
+                  setActiveView(dest);
+                }}
+                onProjectCreated={(created, openAcquire) => {
+                  setProjects((prev) => [created, ...prev]);
+                  setSelectedProjectId(created.id);
+                  setActiveView(openAcquire ? originToAcquireView(created.origin_type) : 'dashboard');
+                }}
+                onProjectDeleted={(deletedId) => {
+                  setProjects((prev) => prev.filter((p) => p.id !== deletedId));
+                  if (selectedProjectId === deletedId) {
+                    setSelectedProjectId('');
+                    setVersions([]);
+                    setSelectedVersionId('');
+                  }
+                }}
+                onNotify={pushToast}
+              />
+            )}
+            {activeView === 'dashboard' && (
+              <DashboardView
+                api={api}
+                projects={projects}
+                selectedProject={selectedProject}
+                versions={versions}
+                selectedVersion={selectedVersion}
+                onSelectVersion={setSelectedVersionId}
+                tasks={tasks}
+                onRefreshAll={handleRefreshAll}
+                onNavigate={(view) => setActiveView(view as ViewId)}
+              />
+            )}
+            {acquireTabForView !== null && (
+              <AcquisitionView
+                api={api}
+                projects={projects}
+                selectedProject={selectedProject}
+                initialTab={acquireTabForView}
+                activeTasks={tasks}
+                onProjectCreated={(created) => {
+                  setProjects((prev) => [created, ...prev]);
+                  setSelectedProjectId(created.id);
+                  pushToast('success', `Created project "${created.name}".`);
+                }}
+                onTaskStarted={() => {
+                  pushToast('info', 'Acquisition task queued — track progress below.');
+                  void refreshTasks();
+                  void refreshProjects();
+                  if (selectedProjectId) {
+                    void refreshProjectVersions(selectedProjectId);
+                  }
+                }}
+              />
+            )}
+            {activeView === 'explorer' && (
+              <ProjectExplorerView
+                api={api}
+                project={selectedProject}
+                version={selectedVersion}
+                initialJumpTarget={jumpTarget}
+                onJumpConsumed={() => setJumpTarget(null)}
+              />
+            )}
+            {activeView === 'symbols' && (
+              <SymbolsView
+                api={api}
+                project={selectedProject}
+                version={selectedVersion}
+                onJumpToSource={handleJumpToSource}
+              />
+            )}
+            {activeView === 'endpoints' && (
+              <EndpointsView
+                api={api}
+                project={selectedProject}
+                version={selectedVersion}
+              />
+            )}
+            {activeView === 'callgraph' && (
+              <CallGraphView
+                api={api}
+                project={selectedProject}
+                version={selectedVersion}
+                onJumpToSource={handleJumpToSource}
+              />
+            )}
+            {activeView === 'audit' && (
+              <AuditWorkspaceView
+                api={api}
+                project={selectedProject}
+                version={selectedVersion}
+                onJumpToSource={handleJumpToSource}
+              />
+            )}
+            {activeView === 'dependencies' && (
+              <DependenciesView
+                api={api}
+                project={selectedProject}
+                version={selectedVersion}
+              />
+            )}
+            {activeView === 'agent' && (
+              <AgentInspectorView
+                api={api}
+                project={selectedProject}
+                version={selectedVersion}
+                onJumpToSource={handleJumpToSource}
+              />
+            )}
+            {activeView === 'reports' && (
+              <ReportsView
+                api={api}
+                project={selectedProject}
+                version={selectedVersion}
+              />
+            )}
+            {activeView === 'settings' && (
+              <SettingsView
+                api={api}
+                connectionMode={connectionMode}
+                platform={platform}
+                healthStatus={healthStatus}
+                theme={theme}
+                onToggleTheme={toggleTheme}
+                onUpdateConnection={(url, token) => {
+                  api.updateConnection(url, token);
+                  handleRefreshAll();
+                }}
+                onCheckHealth={() => void checkHealth()}
+              />
+            )}
+          </div>
         </div>
       </main>
 
@@ -436,6 +609,8 @@ export const App: React.FC = () => {
         onRefresh={() => void refreshTasks()}
         onCancelTask={(id) => void handleCancelTask(id)}
       />
+
+      <ToastHost toasts={toasts} onDismiss={dismissToast} />
     </div>
   );
 };

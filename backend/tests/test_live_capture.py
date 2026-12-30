@@ -798,3 +798,117 @@ def test_source_map_and_asset_path_collisions_complete_cleanly_with_matching_dis
         server.shutdown()
         server.server_close()
         thread.join(timeout=3.0)
+
+
+def test_browser_generated_script_classification_and_separation(
+    db_manager: DatabaseManager,
+    storage_manager: StorageManager,
+) -> None:
+    from backend.application.live_capture import (
+        classify_script_origin,
+        strip_browser_injected_html_scripts,
+    )
+
+    # Pure unit checks
+    assert classify_script_origin("http://127.0.0.1:8080/static/app.js", "fetch('/api/orders');").category == "app_code"
+    assert not classify_script_origin("http://127.0.0.1:8080/static/app.js", "function submitOrder(){}").is_browser_generated
+
+    ext_cls = classify_script_origin("chrome-extension://abcdef/inject.js", "console.log('ext')")
+    assert ext_cls.is_browser_generated and ext_cls.category == "extension_injected"
+
+    hmr_cls = classify_script_origin("http://127.0.0.1:5173/@vite/client", "createHotContext('/src/main.ts');")
+    assert hmr_cls.is_browser_generated and hmr_cls.category == "bundler_runtime"
+
+    pw_cls = classify_script_origin("http://127.0.0.1:8080/helper.js", "window.__playwright__binding__ = () => {};")
+    assert pw_cls.is_browser_generated and pw_cls.category == "automation_injected"
+
+    html = (
+        "<html><head>"
+        "<script src='/static/app.js'></script>"
+        "<script src='chrome-extension://xyz/content.js'></script>"
+        "<script id='__playwright_init'>window.__pwInitScripts = true;</script>"
+        "</head><body>ok</body></html>"
+    )
+    cleaned, stripped = strip_browser_injected_html_scripts(html, page_url="http://127.0.0.1:8080/")
+    assert "/static/app.js" in cleaned
+    assert "chrome-extension://" not in cleaned
+    assert "__pwInitScripts" not in cleaned
+    assert len(stripped) == 2
+
+    # End-to-end live HTTP capture separation check
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+        def do_GET(self) -> None:
+            if self.path == "/":
+                body = (
+                    b"<!doctype html><html><head><title>App</title>"
+                    b"<script src='/static/app.js'></script>"
+                    b"<script src='/@vite/client'></script>"
+                    b"<script src='/pw-helper.js'></script>"
+                    b"</head><body>hello</body></html>"
+                )
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path == "/static/app.js":
+                body = b"export function getOrders() { return fetch('/api/orders'); }"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/javascript")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path == "/@vite/client":
+                body = b"export function createHotContext(path) { console.log('vite-hmr', path); }"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/javascript")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path == "/pw-helper.js":
+                body = b"window.__playwright__binding__ = function() {};"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/javascript")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        projects = ProjectService(db_manager, storage_manager)
+        live = LiveCaptureService(db_manager, storage_manager, project_service=projects)
+        proj = projects.create_project(name="BrowserGen Filter Lab", origin_type="live_web")
+        result = live.capture_live(
+            proj.id,
+            scope=_make_scope(f"http://127.0.0.1:{port}/", ["127.0.0.1"]),
+            allow_local_targets=True,
+            engine="http",
+        )
+        ver_id = result["project_version_id"]
+        art_rows = db_manager.fetch_all(
+            "SELECT relative_path, is_excluded_from_analysis FROM artifacts WHERE project_version_id = ?",
+            (ver_id,),
+        )
+        by_path = {r["relative_path"]: int(r["is_excluded_from_analysis"]) for r in art_rows}
+        assert by_path["source/assets/scripts/static/app.js"] == 0
+        assert any(p.startswith("source/browser-generated/bundler-runtime/") and excl == 1 for p, excl in by_path.items())
+        assert any(p.startswith("source/browser-generated/automation/") and excl == 1 for p, excl in by_path.items())
+        assert "source/browser-generated/classification-manifest.json" in by_path
+
+        vroot = storage_manager.get_version_root(proj.id, ver_id)
+        manifest = json.loads((vroot / "source/browser-generated/classification-manifest.json").read_text(encoding="utf-8"))
+        assert manifest["summary"]["app_scripts_count"] == 1
+        assert manifest["summary"]["browser_generated_scripts_count"] == 2
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=3.0)
