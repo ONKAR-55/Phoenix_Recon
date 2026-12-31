@@ -14,6 +14,7 @@ import time
 import uuid
 from collections import deque
 from dataclasses import dataclass, field
+from difflib import SequenceMatcher
 from html.parser import HTMLParser
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -120,6 +121,10 @@ _INLINE_SCRIPT_TAG_RE = re.compile(
     r"<script\b([^>]*)>([\s\S]*?)</script\s*>",
     re.IGNORECASE,
 )
+
+_ACTIVE_DISCOVERY_MAX_PROBES = 150
+_ACTIVE_DISCOVERY_MINIMUM_REQUESTS = 8
+_ACTIVE_DISCOVERY_SOFT_404_SIMILARITY = 0.90
 
 
 @dataclass(frozen=True, slots=True)
@@ -908,7 +913,7 @@ class JsBeautifier:
 
 
 class _HtmlLinkExtractor(HTMLParser):
-    """Extracts page title, anchor links, and passive static asset URLs without executing scripts."""
+    """Extracts page title, anchor links, forms, frames, srcset, and passive static asset URLs."""
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
@@ -916,6 +921,8 @@ class _HtmlLinkExtractor(HTMLParser):
         self.title_parts: list[str] = []
         self.links: list[str] = []
         self.assets: list[tuple[str, str]] = []  # (url, asset_role)
+        self.form_actions: list[str] = []
+        self.meta_generator: str | None = None
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         tag_l = tag.lower()
@@ -925,6 +932,20 @@ class _HtmlLinkExtractor(HTMLParser):
             self.in_title = True
         elif tag_l == "a" and "href" in attr_map:
             self.links.append(attr_map["href"])
+        elif tag_l == "form" and attr_map.get("action"):
+            self.form_actions.append(attr_map["action"])
+        elif tag_l == "iframe" and attr_map.get("src"):
+            self.links.append(attr_map["src"])
+        elif tag_l == "meta":
+            http_equiv = (attr_map.get("http-equiv") or "").lower()
+            name_attr = (attr_map.get("name") or "").lower()
+            content_attr = attr_map.get("content") or ""
+            if http_equiv == "refresh" and "url=" in content_attr.lower():
+                m = re.search(r"url\s*=\s*['\"]?([^'\";\s]+)", content_attr, re.IGNORECASE)
+                if m:
+                    self.links.append(m.group(1))
+            elif name_attr == "generator" and content_attr.strip():
+                self.meta_generator = content_attr.strip()[:120]
         elif tag_l == "script" and "src" in attr_map:
             self.assets.append((attr_map["src"], AssetRole.SCRIPT.value))
         elif tag_l == "link" and "href" in attr_map:
@@ -940,10 +961,21 @@ class _HtmlLinkExtractor(HTMLParser):
                 self.assets.append((attr_map["href"], AssetRole.SCRIPT.value))
             elif as_attr == "style":
                 self.assets.append((attr_map["href"], AssetRole.STYLESHEET.value))
-        elif tag_l == "img" and "src" in attr_map:
-            self.assets.append((attr_map["src"], AssetRole.IMAGE.value))
+        elif tag_l == "img":
+            if "src" in attr_map:
+                self.assets.append((attr_map["src"], AssetRole.IMAGE.value))
+            if attr_map.get("srcset"):
+                for part in attr_map["srcset"].split(","):
+                    candidate = part.strip().split()[0] if part.strip() else ""
+                    if candidate and not candidate.startswith("data:"):
+                        self.assets.append((candidate, AssetRole.IMAGE.value))
         elif tag_l in {"source", "video", "audio"} and "src" in attr_map:
             self.assets.append((attr_map["src"], AssetRole.MEDIA.value))
+
+        # Passive data-* navigation/API references (never executed)
+        for data_attr in ("data-href", "data-url"):
+            if attr_map.get(data_attr) and not attr_map[data_attr].startswith(("#", "data:", "javascript:")):
+                self.links.append(attr_map[data_attr])
 
     def handle_endtag(self, tag: str) -> None:
         if tag.lower() == "title":
@@ -957,6 +989,219 @@ class _HtmlLinkExtractor(HTMLParser):
     def title(self) -> str | None:
         joined = "".join(self.title_parts).strip()
         return joined or None
+
+
+_JS_FETCH_RE = re.compile(
+    r"""\bfetch\s*\(\s*(['"`])([^'"`\n\\]{1,300})\1""",
+)
+_JS_AXIOS_RE = re.compile(
+    r"""\baxios\.(get|post|put|patch|delete|head|options)\s*\(\s*(['"`])([^'"`\n\\]{1,300})\2""",
+    re.IGNORECASE,
+)
+_JS_XHR_OPEN_RE = re.compile(
+    r"""\.open\s*\(\s*(['"])(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\1\s*,\s*(['"`])([^'"`\n\\]{1,300})\3""",
+    re.IGNORECASE,
+)
+_JS_WS_RE = re.compile(
+    r"""\bnew\s+(?:WebSocket|EventSource)\s*\(\s*(['"`])([^'"`\n\\]{1,300})\1""",
+)
+_JS_REL_API_RE = re.compile(
+    r"""(['"`])(/(?:api|v[0-9]+|graphql|rest|oauth|auth)/[A-Za-z0-9_./:-]{0,200})\1""",
+    re.IGNORECASE,
+)
+_SITEMAP_LOC_RE = re.compile(r"<loc>\s*([^<\s]+)\s*</loc>", re.IGNORECASE)
+_ROBOTS_PATH_RE = re.compile(r"(?im)^\s*(allow|disallow|sitemap)\s*:\s*(\S+)")
+
+_SECURITY_HEADER_NAMES = (
+    "content-security-policy",
+    "strict-transport-security",
+    "x-frame-options",
+    "x-content-type-options",
+    "referrer-policy",
+    "permissions-policy",
+    "access-control-allow-origin",
+)
+_SERVER_HEADER_NAMES = (
+    "server",
+    "x-powered-by",
+    "x-aspnet-version",
+    "x-generator",
+    "via",
+)
+
+
+class PassiveEndpointExtractor:
+    """Katana-style passive endpoint and URL extractor over already-fetched resources."""
+
+    @staticmethod
+    def extract_from_js(js_text: str, source_url: str = "") -> list[dict[str, str]]:
+        """Extract inferred API/WebSocket endpoint references statically from JS source."""
+        seen: set[tuple[str, str]] = set()
+        found: list[dict[str, str]] = []
+        sample = js_text[:500_000]
+
+        def _add(method: str, raw_target: str, kind: str) -> None:
+            target = (raw_target or "").strip()
+            if not target or "${" in target or target.startswith(("data:", "javascript:", "mailto:")):
+                return
+            key = (method.upper(), target)
+            if key in seen:
+                return
+            seen.add(key)
+            found.append(
+                {
+                    "http_method": method.upper(),
+                    "target": redact_url(target),
+                    "kind": kind,
+                    "source_url": redact_url(source_url) if source_url else "",
+                    "provenance": "inferred",
+                }
+            )
+
+        for m in _JS_FETCH_RE.finditer(sample):
+            _add("GET", m.group(2), "fetch")
+        for m in _JS_AXIOS_RE.finditer(sample):
+            _add(m.group(1), m.group(3), "axios")
+        for m in _JS_XHR_OPEN_RE.finditer(sample):
+            _add(m.group(2), m.group(4), "xhr")
+        for m in _JS_WS_RE.finditer(sample):
+            _add("WS", m.group(2), "realtime")
+        for m in _JS_REL_API_RE.finditer(sample):
+            _add("UNKNOWN", m.group(2), "path_literal")
+        return found
+
+    @staticmethod
+    def parse_robots_txt(robots_text: str, base_url: str) -> tuple[list[str], list[str]]:
+        """Return (page_urls, sitemap_urls) extracted passively from robots.txt."""
+        pages: list[str] = []
+        sitemaps: list[str] = []
+        for directive, value in _ROBOTS_PATH_RE.findall(robots_text[:200_000]):
+            d_low = directive.lower()
+            val = value.strip()
+            if not val or "*" in val:
+                continue
+            if d_low == "sitemap":
+                sitemaps.append(urljoin(base_url, val))
+            elif val.startswith("/"):
+                pages.append(urljoin(base_url, val))
+        return list(dict.fromkeys(pages)), list(dict.fromkeys(sitemaps))
+
+    @staticmethod
+    def parse_sitemap_xml(xml_text: str) -> list[str]:
+        """Extract <loc> URLs passively from sitemap.xml."""
+        urls = [loc.strip() for loc in _SITEMAP_LOC_RE.findall(xml_text[:500_000]) if loc.strip()]
+        return list(dict.fromkeys(urls))
+
+
+def build_http_metadata_record(
+    *,
+    url: str,
+    status_code: int,
+    headers: dict[str, str],
+    body_bytes: bytes,
+    duration_ms: int,
+    redirect_chain: list[str] | None = None,
+    title: str | None = None,
+    meta_generator: str | None = None,
+) -> dict[str, Any]:
+    """httpx-style passive HTTP metadata & security-header profiler on already-fetched responses."""
+    lower_headers = {k.lower(): str(v) for k, v in headers.items()}
+    ctype = lower_headers.get("content-type", "").split(";")[0].strip().lower()
+
+    server_headers: dict[str, str] = {}
+    for name in _SERVER_HEADER_NAMES:
+        if name in lower_headers:
+            server_headers[name] = str(redact_secrets(lower_headers[name]))[:200]
+
+    security_headers: dict[str, str | None] = {}
+    missing_security: list[str] = []
+    for name in _SECURITY_HEADER_NAMES:
+        if name in lower_headers:
+            security_headers[name] = str(redact_secrets(lower_headers[name]))[:300]
+        else:
+            security_headers[name] = None
+            if "html" in ctype and name != "access-control-allow-origin":
+                missing_security.append(name)
+
+    tech_hints: list[str] = []
+    joined_srv = " ".join(server_headers.values()).lower()
+    for token, label in (
+        ("express", "Express"),
+        ("next.js", "Next.js"),
+        ("django", "Django"),
+        ("flask", "Flask"),
+        ("werkzeug", "Flask/Werkzeug"),
+        ("php", "PHP"),
+        ("laravel", "Laravel"),
+        ("asp.net", "ASP.NET"),
+        ("nginx", "Nginx"),
+        ("apache", "Apache"),
+        ("cloudflare", "Cloudflare"),
+    ):
+        if token in joined_srv and label not in tech_hints:
+            tech_hints.append(label)
+
+    if meta_generator:
+        tech_hints.append(meta_generator[:80])
+
+    if "html" in ctype or "javascript" in ctype:
+        body_sample = body_bytes[:80_000].decode("utf-8", errors="replace").lower()
+        for token, label in (
+            ("__next_data__", "Next.js"),
+            ("data-reactroot", "React"),
+            ("ng-version", "Angular"),
+            ("data-v-", "Vue.js"),
+            ("wp-content", "WordPress"),
+        ):
+            if token in body_sample and label not in tech_hints:
+                tech_hints.append(label)
+
+    return {
+        "url": redact_url(url),
+        "status_code": status_code,
+        "content_type": ctype or None,
+        "content_length": len(body_bytes),
+        "duration_ms": duration_ms,
+        "title": title,
+        "redirect_chain": [redact_url(r) for r in (redirect_chain or [])],
+        "server_headers": server_headers,
+        "security_headers": security_headers,
+        "missing_security_headers": missing_security,
+        "tech_hints": tech_hints,
+        "provenance": "observed_metadata",
+    }
+
+
+class HistoricalUrlDiscovery:
+    """gau-style passive historical URL parser & scope filter (offline-safe, opt-in only)."""
+
+    @staticmethod
+    def parse_cdx_urls(payload_json: str, gate: ScopePolicyGate) -> list[dict[str, str]]:
+        """Parse Wayback CDX JSON rows into deduplicated, redacted, in-scope URL candidates."""
+        try:
+            rows = json.loads(payload_json)
+        except (ValueError, TypeError):
+            return []
+        if not isinstance(rows, list) or len(rows) < 2:
+            return []
+
+        header = rows[0] if isinstance(rows[0], list) else []
+        orig_idx = header.index("original") if "original" in header else 0
+        seen: set[str] = set()
+        results: list[dict[str, str]] = []
+        for row in rows[1:]:
+            if not isinstance(row, list) or orig_idx >= len(row):
+                continue
+            raw_url = str(row[orig_idx]).strip()
+            decision = gate.check_url(raw_url, resolve_dns=False)
+            if not decision.allowed or not decision.normalized_url:
+                continue
+            safe = redact_url(decision.normalized_url)
+            if safe in seen:
+                continue
+            seen.add(safe)
+            results.append({"url": safe, "source": "cdx_archive", "provenance": "inferred"})
+        return results
 
 
 def _classify_asset_type_and_folder(url: str, content_type: str | None, asset_role: str | None = None) -> tuple[str, str]:
@@ -1184,12 +1429,30 @@ class _CaptureSessionState:
         self.visited_pages: set[str] = set()
         self.fetched_assets: dict[str, str] = {}  # url -> artifact_id
         self.observed_api_records: list[dict[str, Any]] = []
+        self.discovered_endpoints: list[dict[str, str]] = []
+        self._discovered_endpoint_keys: set[tuple[str, str]] = set()
+        self.http_metadata_records: list[dict[str, Any]] = []
+        self._http_metadata_urls: set[str] = set()
         self.frontend_route_records: list[dict[str, Any]] = []
         self.script_classifications: list[dict[str, Any]] = []
         self.stripped_inline_scripts: list[dict[str, Any]] = []
         self.pages_visited_count = 0
         self.requests_count = 0
         self.errors: list[str] = []
+
+    def add_discovered_endpoint(self, entry: dict[str, str]) -> None:
+        key = (entry.get("http_method", "UNKNOWN"), entry.get("target", ""))
+        if not key[1] or key in self._discovered_endpoint_keys:
+            return
+        self._discovered_endpoint_keys.add(key)
+        self.discovered_endpoints.append(entry)
+
+    def add_http_metadata(self, record: dict[str, Any]) -> None:
+        url = str(record.get("url") or "")
+        if not url or url in self._http_metadata_urls:
+            return
+        self._http_metadata_urls.add(url)
+        self.http_metadata_records.append(record)
 
     def check_budgets(self, *, for_page: bool = False) -> str | None:
         if self.token and self.token.is_cancelled:
@@ -1214,6 +1477,7 @@ class _CaptureSessionState:
                 """,
                 (str(uuid.uuid4()), self.run_id, event_type, safe_msg, safe_details, utc_now_iso()),
             )
+
 
     def record_observed_request(
         self,
@@ -2044,6 +2308,11 @@ class HttpReconstructionEngine:
         )
 
         with httpx.Client(follow_redirects=False, timeout=httpx.Timeout(10.0)) as client:
+            # Passive well-known metadata seeding (robots.txt & sitemap.xml) inside ScopePolicyGate
+            root_parsed = urlsplit(state.scope.root_url.strip())
+            origin_base = f"{root_parsed.scheme}://{root_parsed.netloc}"
+            self._seed_passive_well_known(state, client, origin_base, queue)
+
             while queue:
                 budget_stop = state.check_budgets(for_page=True)
                 if budget_stop:
@@ -2104,6 +2373,29 @@ class HttpReconstructionEngine:
                         parser.feed(html_text)
                     except Exception:
                         pass
+
+                    state.add_http_metadata(
+                        build_http_metadata_record(
+                            url=fetched.final_url,
+                            status_code=fetched.status_code,
+                            headers=fetched.headers,
+                            body_bytes=fetched.body,
+                            duration_ms=fetched.duration_ms,
+                            redirect_chain=fetched.redirect_chain,
+                            title=parser.title,
+                            meta_generator=parser.meta_generator,
+                        )
+                    )
+                    for action in parser.form_actions:
+                        state.add_discovered_endpoint(
+                            {
+                                "http_method": "FORM",
+                                "target": redact_url(urljoin(fetched.final_url, action)),
+                                "kind": "html_form_action",
+                                "source_url": redact_url(fetched.final_url),
+                                "provenance": "inferred",
+                            }
+                        )
 
                     raw_page_rel = normalize_url_to_source_path(
                         fetched.final_url,
@@ -2219,6 +2511,69 @@ class HttpReconstructionEngine:
                     state.task_ctx.update_progress(pct, f"Captured {state.pages_visited_count} pages")
 
         return stop_reason
+
+    def _seed_passive_well_known(
+        self,
+        state: _CaptureSessionState,
+        client: httpx.Client,
+        origin_base: str,
+        queue: deque[tuple[str, int, str, str | None]],
+    ) -> None:
+        """Passively inspect robots.txt and sitemap.xml if in scope and within budget."""
+        if state.scope.max_requests <= 4:
+            return
+        sitemap_candidates: list[str] = [f"{origin_base}/sitemap.xml"]
+        robots_url = f"{origin_base}/robots.txt"
+        if not state.check_budgets():
+            robots_resp = state.fetch_with_policy(
+                client, robots_url, method="GET", resource_type="other"
+            )
+            if robots_resp and robots_resp.status_code == 200 and robots_resp.body:
+                robots_text = robots_resp.body.decode("utf-8", errors="replace")
+                pages, sitemaps = PassiveEndpointExtractor.parse_robots_txt(robots_text, origin_base)
+                for sm in sitemaps:
+                    if sm not in sitemap_candidates:
+                        sitemap_candidates.append(sm)
+                for p_url in pages[:25]:
+                    dec = state.gate.check_url(p_url, resolve_dns=False)
+                    if dec.allowed and dec.normalized_url not in state.visited_pages:
+                        state.add_discovered_endpoint(
+                            {
+                                "http_method": "GET",
+                                "target": redact_url(dec.normalized_url),
+                                "kind": "robots_txt",
+                                "source_url": redact_url(robots_url),
+                                "provenance": "inferred",
+                            }
+                        )
+                        if state.scope.max_depth >= 1:
+                            queue.append((dec.normalized_url, 1, PageDiscoveryMethod.MANUAL_SEED.value, None))
+
+        for sm_url in sitemap_candidates[:3]:
+            if state.check_budgets():
+                break
+            sm_dec = state.gate.check_url(sm_url, resolve_dns=False)
+            if not sm_dec.allowed:
+                continue
+            sm_resp = state.fetch_with_policy(
+                client, sm_dec.normalized_url, method="GET", resource_type="other"
+            )
+            if sm_resp and sm_resp.status_code == 200 and b"<loc>" in sm_resp.body.lower():
+                sm_text = sm_resp.body.decode("utf-8", errors="replace")
+                for loc_url in PassiveEndpointExtractor.parse_sitemap_xml(sm_text)[:40]:
+                    l_dec = state.gate.check_url(loc_url, resolve_dns=False)
+                    if l_dec.allowed and l_dec.normalized_url not in state.visited_pages:
+                        state.add_discovered_endpoint(
+                            {
+                                "http_method": "GET",
+                                "target": redact_url(l_dec.normalized_url),
+                                "kind": "sitemap_xml",
+                                "source_url": redact_url(sm_dec.normalized_url),
+                                "provenance": "inferred",
+                            }
+                        )
+                        if state.scope.max_depth >= 1:
+                            queue.append((l_dec.normalized_url, 1, PageDiscoveryMethod.MANUAL_SEED.value, None))
 
     def _download_asset(
         self,
@@ -2351,6 +2706,9 @@ class HttpReconstructionEngine:
             )
 
         if art_type == ArtifactType.JAVASCRIPT.value and not is_browser_gen:
+            js_text = fetched.body.decode("utf-8", errors="replace")
+            for ep in PassiveEndpointExtractor.extract_from_js(js_text, fetched.final_url):
+                state.add_discovered_endpoint(ep)
             state.process_source_map(
                 client=client,
                 js_artifact_id=art_id,
@@ -2553,6 +2911,39 @@ class PlaywrightCaptureEngine:
                     return
 
                 ctype = (fetched.headers.get("content-type") or "").split(";")[0].strip().lower()
+                if res_type == "document" and fetched.status_code < 400:
+                    doc_title: str | None = None
+                    doc_gen: str | None = None
+                    if "html" in ctype:
+                        doc_parser = _HtmlLinkExtractor()
+                        try:
+                            doc_parser.feed(fetched.body.decode("utf-8", errors="replace"))
+                            doc_title = doc_parser.title
+                            doc_gen = doc_parser.meta_generator
+                        except Exception:
+                            pass
+                        for action in doc_parser.form_actions:
+                            state.add_discovered_endpoint(
+                                {
+                                    "http_method": "FORM",
+                                    "target": redact_url(urljoin(fetched.final_url, action)),
+                                    "kind": "html_form_action",
+                                    "source_url": redact_url(fetched.final_url),
+                                    "provenance": "inferred",
+                                }
+                            )
+                    state.add_http_metadata(
+                        build_http_metadata_record(
+                            url=fetched.final_url,
+                            status_code=fetched.status_code,
+                            headers=fetched.headers,
+                            body_bytes=fetched.body,
+                            duration_ms=fetched.duration_ms,
+                            redirect_chain=fetched.redirect_chain,
+                            title=doc_title,
+                            meta_generator=doc_gen,
+                        )
+                    )
                 # Save static subresources captured via browser interception
                 if res_type != "document" and fetched.status_code < 400:
                     norm_asset = fetched.final_url
@@ -2630,6 +3021,9 @@ class PlaywrightCaptureEngine:
                                     artifact_type=art_type,
                                 )
                             if art_type == ArtifactType.JAVASCRIPT.value and not is_browser_gen:
+                                js_text = fetched.body.decode("utf-8", errors="replace")
+                                for ep in PassiveEndpointExtractor.extract_from_js(js_text, norm_asset):
+                                    state.add_discovered_endpoint(ep)
                                 captured_js_queue.append(
                                     (art_id, norm_asset, fetched.body, fetched.headers, current_page_id)
                                 )
@@ -2651,6 +3045,10 @@ class PlaywrightCaptureEngine:
             page.route("**/*", handle_route)
 
             try:
+                root_parsed = urlsplit(state.scope.root_url.strip())
+                origin_base = f"{root_parsed.scheme}://{root_parsed.netloc}"
+                http_helper._seed_passive_well_known(state, client, origin_base, queue)
+
                 while queue:
                     budget_stop = state.check_budgets(for_page=True)
                     if budget_stop:
@@ -2827,6 +3225,159 @@ class PlaywrightCaptureEngine:
                 except Exception:
                     pass
 
+        return stop_reason
+
+
+class ActiveContentDiscovery:
+    """Authorized background path discovery for live acquisitions.
+
+    Uses the existing scope gate, request budget, rate limiter, cancellation
+    token, and observed-request persistence rather than adding a separate
+    acquisition workflow.
+    """
+
+    def __init__(self, state: _CaptureSessionState) -> None:
+        self.state = state
+        self.wordlist_path = Path(__file__).with_name("live_content_wordlist.txt")
+
+    def _load_words(self) -> list[str]:
+        try:
+            lines = self.wordlist_path.read_text(encoding="utf-8").splitlines()
+        except OSError as exc:
+            self.state.log_event(
+                "active_discovery_error",
+                f"Unable to load active discovery wordlist: {redact_secrets(str(exc))}",
+            )
+            return []
+
+        words: list[str] = []
+        seen: set[str] = set()
+        for raw_line in lines:
+            word = raw_line.strip()
+            if not word or word.startswith("#"):
+                continue
+            if word.startswith("/") or word.startswith("\\") or ".." in word:
+                continue
+            if any(char in word for char in ("\x00", "\r", "\n", "?")):
+                continue
+            key = word.lower()
+            if key not in seen:
+                seen.add(key)
+                words.append(word)
+        return words
+
+    def _base_url(self) -> str:
+        parsed = urlsplit(self.state.scope.root_url.strip())
+        root_path = (parsed.path or "/").rstrip("/")
+        base_path = f"{root_path}/" if root_path else "/"
+        return urlunsplit((parsed.scheme, parsed.netloc, base_path, "", ""))
+
+    def _baseline_probe(
+        self,
+        client: httpx.Client,
+        base_url: str,
+    ) -> tuple[int | None, bytes]:
+        probe = urljoin(base_url, f".phoenix-recon-missing-{uuid.uuid4().hex}")
+        fetched = self.state.fetch_with_policy(
+            client,
+            probe,
+            method="GET",
+            resource_type="active_discovery",
+        )
+        if fetched is None:
+            return None, b""
+        return fetched.status_code, fetched.body
+
+    def _is_soft_404(
+        self,
+        candidate_body: bytes,
+        baseline_body: bytes,
+    ) -> bool:
+        if not baseline_body:
+            return False
+        candidate_text = b" ".join(candidate_body[:4096].split()).lower()
+        baseline_text = b" ".join(baseline_body[:4096].split()).lower()
+        if not candidate_text or not baseline_text:
+            return False
+        return (
+            SequenceMatcher(None, candidate_text, baseline_text).ratio()
+            >= _ACTIVE_DISCOVERY_SOFT_404_SIMILARITY
+        )
+
+    def discover(self) -> str | None:
+        """Probe a bounded, scope-gated wordlist and add discovered endpoints."""
+        budget_remaining = self.state.scope.max_requests - self.state.requests_count
+        if budget_remaining < _ACTIVE_DISCOVERY_MINIMUM_REQUESTS:
+            return "active_discovery_request_budget_reached"
+
+        words = self._load_words()
+        if not words:
+            return None
+
+        base_url = self._base_url()
+        probed = 0
+        interesting = 0
+        stop_reason: str | None = None
+
+        self.state.log_event(
+            "active_discovery_started",
+            f"Started bounded active content discovery against {redact_url(base_url)}",
+            {"wordlist_entries": len(words), "probe_limit": _ACTIVE_DISCOVERY_MAX_PROBES},
+        )
+
+        with httpx.Client(follow_redirects=False, timeout=httpx.Timeout(10.0)) as client:
+            baseline_status, baseline_body = self._baseline_probe(client, base_url)
+
+            for word in words:
+                if probed >= _ACTIVE_DISCOVERY_MAX_PROBES:
+                    stop_reason = "active_discovery_probe_limit_reached"
+                    break
+                if self.state.check_budgets() is not None:
+                    stop_reason = self.state.check_budgets()
+                    break
+
+                candidate_url = urljoin(base_url, word)
+                fetched = self.state.fetch_with_policy(
+                    client,
+                    candidate_url,
+                    method="GET",
+                    resource_type="active_discovery",
+                )
+                probed += 1
+                if fetched is None:
+                    continue
+
+                status = fetched.status_code
+                if status == 404:
+                    continue
+                if status == baseline_status and self._is_soft_404(fetched.body, baseline_body):
+                    continue
+
+                interesting += 1
+                target = redact_url(fetched.final_url)
+                self.state.add_discovered_endpoint(
+                    {
+                        "http_method": "GET",
+                        "target": target,
+                        "kind": "active_content_discovery",
+                        "http_status": str(status),
+                    }
+                )
+                self.state.log_event(
+                    "active_discovery_finding",
+                    f"Active discovery found {target} (HTTP {status})",
+                    {"url": target, "status": status, "word": word},
+                )
+
+        self.state.log_event(
+            "active_discovery_finished",
+            f"Active discovery finished after {probed} probes with {interesting} findings",
+            {
+                "probes": probed,
+                "findings": interesting,
+                "stop_reason": stop_reason,
+            },
+        )
         return stop_reason
 
 
@@ -3097,6 +3648,22 @@ class LiveCaptureService:
             state.errors.append(err_msg)
             state.log_event("capture_error", f"Live capture encountered error: {err_msg}")
 
+        if not cancelled:
+            errors_before_active_discovery = len(state.errors)
+            try:
+                ActiveContentDiscovery(state).discover()
+            except TaskCancelledError:
+                cancelled = True
+                stop_reason = "cancelled"
+            except Exception as exc:
+                err_msg = str(redact_secrets(str(exc)))
+                state.log_event(
+                    "active_discovery_error",
+                    f"Active content discovery encountered error: {err_msg}",
+                )
+            finally:
+                del state.errors[errors_before_active_discovery:]
+
         # Write structured code-editor inventory files & manifest under source/
         self._write_reconstruction_outputs(state, used_engine=used_engine, stop_reason=stop_reason)
 
@@ -3283,6 +3850,46 @@ class LiveCaptureService:
             content=apis_payload,
             artifact_type=ArtifactType.MANIFEST.value,
             provenance_type=ProvenanceType.GENERATED.value,
+            mime_type="application/json",
+            index_in_fts=True,
+        )
+
+        discovered_payload = json.dumps(
+            redact_secrets(
+                {
+                    "project_version_id": state.version_id,
+                    "note": "Statically inferred endpoint & URL candidates (Katana-style passive extraction).",
+                    "discovered_count": len(state.discovered_endpoints),
+                    "discovered_endpoints": state.discovered_endpoints,
+                }
+            ),
+            indent=2,
+            sort_keys=True,
+        ).encode("utf-8")
+        state.save_source_artifact(
+            relative_path="source/api-endpoints/discovered-endpoints.json",
+            content=discovered_payload,
+            artifact_type=ArtifactType.MANIFEST.value,
+            provenance_type=ProvenanceType.INFERRED.value,
+            mime_type="application/json",
+            index_in_fts=True,
+        )
+
+        http_meta_payload = json.dumps(
+            {
+                "project_version_id": state.version_id,
+                "note": "Passive HTTP response metadata, tech hints, and security headers (httpx-style).",
+                "records_count": len(state.http_metadata_records),
+                "records": state.http_metadata_records,
+            },
+            indent=2,
+            sort_keys=True,
+        ).encode("utf-8")
+        state.save_source_artifact(
+            relative_path="source/http-metadata.json",
+            content=http_meta_payload,
+            artifact_type=ArtifactType.MANIFEST.value,
+            provenance_type=ProvenanceType.OBSERVED_METADATA.value,
             mime_type="application/json",
             index_in_fts=True,
         )

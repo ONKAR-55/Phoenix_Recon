@@ -912,3 +912,144 @@ def test_browser_generated_script_classification_and_separation(
         server.shutdown()
         server.server_close()
         thread.join(timeout=3.0)
+
+
+def test_passive_endpoint_extraction_http_metadata_and_cdx_parser(
+    db_manager: DatabaseManager,
+    storage_manager: StorageManager,
+) -> None:
+    from backend.application.live_capture import (
+        HistoricalUrlDiscovery,
+        PassiveEndpointExtractor,
+        build_http_metadata_record,
+    )
+
+    # Katana-style JS extraction
+    js = (
+        "fetch('/api/v1/users'); "
+        "axios.post('/api/v1/orders', data); "
+        "xhr.open('DELETE', '/api/v1/session'); "
+        "new WebSocket('wss://app.example.com/ws/events'); "
+        "const p = '/graphql/query';"
+    )
+    extracted = PassiveEndpointExtractor.extract_from_js(js, "https://app.example.com/app.js")
+    targets = {(e["http_method"], e["target"]) for e in extracted}
+    assert ("GET", "/api/v1/users") in targets
+    assert ("POST", "/api/v1/orders") in targets
+    assert ("DELETE", "/api/v1/session") in targets
+    assert ("WS", "wss://app.example.com/ws/events") in targets
+    assert ("UNKNOWN", "/graphql/query") in targets
+
+    # robots.txt & sitemap.xml parsing
+    pages, sitemaps = PassiveEndpointExtractor.parse_robots_txt(
+        "User-agent: *\nDisallow: /admin\nSitemap: /custom-sitemap.xml\n",
+        "http://127.0.0.1:8080",
+    )
+    assert "http://127.0.0.1:8080/admin" in pages
+    assert "http://127.0.0.1:8080/custom-sitemap.xml" in sitemaps
+    assert PassiveEndpointExtractor.parse_sitemap_xml(
+        "<urlset><url><loc>http://127.0.0.1:8080/docs</loc></url></urlset>"
+    ) == ["http://127.0.0.1:8080/docs"]
+
+    # httpx-style HTTP metadata record
+    meta = build_http_metadata_record(
+        url="http://127.0.0.1:8080/?token=secret123",
+        status_code=200,
+        headers={"Content-Type": "text/html; charset=utf-8", "Server": "nginx/1.25", "X-Frame-Options": "DENY"},
+        body_bytes=b"<html><div id='__next_data__'></div></html>",
+        duration_ms=42,
+        title="Home",
+    )
+    assert "secret123" not in meta["url"]
+    assert "content-security-policy" in meta["missing_security_headers"]
+    assert "x-frame-options" not in meta["missing_security_headers"]
+    assert "Nginx" in meta["tech_hints"]
+    assert "Next.js" in meta["tech_hints"]
+
+    # gau-style offline CDX parser (scope-filtered + redacted)
+    gate = ScopePolicyGate(_make_scope("https://example.com/", ["example.com"]), allow_local_targets=False)
+    cdx = json.dumps([
+        ["original"],
+        ["https://example.com/old-api?api_key=leak999"],
+        ["https://evil.example.org/out-of-scope"],
+        ["https://example.com/old-api?api_key=leak999"],
+    ])
+    hist = HistoricalUrlDiscovery.parse_cdx_urls(cdx, gate)
+    assert len(hist) == 1
+    assert "leak999" not in hist[0]["url"]
+
+    # Integration: verify HttpReconstructionEngine emits discovered-endpoints.json & http-metadata.json
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+        def do_GET(self) -> None:
+            if self.path == "/robots.txt":
+                body = b"User-agent: *\nAllow: /about\n"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path == "/sitemap.xml":
+                body = b"<urlset><url><loc>http://127.0.0.1:" + str(self.server.server_address[1]).encode() + b"/pricing</loc></url></urlset>"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/xml")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path in {"/", "/about", "/pricing"}:
+                body = (
+                    b"<!doctype html><html><head><title>Portal</title>"
+                    b"<script src='/static/client.js'></script>"
+                    b"</head><body><form action='/submit-feedback'></form></body></html>"
+                )
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Server", "Express")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path == "/static/client.js":
+                body = b"export async function load() { return fetch('/api/v2/profile'); }"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/javascript")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        projects = ProjectService(db_manager, storage_manager)
+        live = LiveCaptureService(db_manager, storage_manager, project_service=projects)
+        proj = projects.create_project(name="Passive Recon Lab", origin_type="live_web")
+        result = live.capture_live(
+            proj.id,
+            scope=_make_scope(f"http://127.0.0.1:{port}/", ["127.0.0.1"]),
+            allow_local_targets=True,
+            engine="http",
+        )
+        vroot = storage_manager.get_version_root(proj.id, result["project_version_id"])
+        disc = json.loads((vroot / "source/api-endpoints/discovered-endpoints.json").read_text(encoding="utf-8"))
+        disc_targets = {e["target"] for e in disc["discovered_endpoints"]}
+        assert "/api/v2/profile" in disc_targets
+        assert f"http://127.0.0.1:{port}/submit-feedback" in disc_targets
+        assert f"http://127.0.0.1:{port}/about" in disc_targets
+        assert f"http://127.0.0.1:{port}/pricing" in disc_targets
+
+        http_meta = json.loads((vroot / "source/http-metadata.json").read_text(encoding="utf-8"))
+        assert http_meta["records_count"] >= 1
+        root_rec = next(r for r in http_meta["records"] if r["url"] == f"http://127.0.0.1:{port}/")
+        assert root_rec["title"] == "Portal"
+        assert "Express" in root_rec["tech_hints"]
+        assert "content-security-policy" in root_rec["missing_security_headers"]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=3.0)
